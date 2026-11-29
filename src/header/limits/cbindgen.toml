@@ -4,7 +4,6 @@
 include_guard = "_RELIBC_LIMITS_H"
 after_includes = """
 #include <bits/limits/ptdi.h> // for PTHREAD_DESTRUCTOR_ITERATIONS
-#define LINK_MAX 127
 #define NGROUPS_MAX 16 // the stafeto process record holds sixteen supplementary groups
 #define PATH_MAX 512 // the stafeto layer's limit; PATH_MAX in mod.rs is the same
 #define ARG_MAX 65536 // the stafeto layer's limit; ARG_MAX in mod.rs is the same

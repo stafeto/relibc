@@ -165,7 +165,9 @@ pub const RE_DUP_MAX: c_long = _POSIX2_RE_DUP_MAX;
 pub const HOST_NAME_MAX: c_long = _POSIX_HOST_NAME_MAX;
 pub const LOGIN_NAME_MAX: c_long = 255;
 pub const GETENTROPY_MAX: c_long = 256;
-/// Maximum number of links to a single file.
+/// Maximum number of links to a single file. On stafeto this is the value of pathconf for the
+/// volumes that keep a list of links; limits.h does not define LINK_MAX (it varies by path, and
+/// pathconf says 1 on the layered root and /data).
 #[cfg(not(stafeto))]
 pub const LINK_MAX: c_long = 127;
 #[cfg(stafeto)]
