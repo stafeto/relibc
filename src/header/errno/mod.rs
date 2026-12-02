@@ -55,6 +55,7 @@ pub const ENOEXEC: c_int = 8; /* Exec format error */
 pub const EBADF: c_int = 9; /* Bad file number */
 pub const ECHILD: c_int = 10; /* No child processes */
 pub const EAGAIN: c_int = 11; /* Try again */
+pub const EWOULDBLOCK: c_int = EAGAIN; /* Operation would block, the same number as EAGAIN */
 pub const ENOMEM: c_int = 12; /* Out of memory */
 pub const EACCES: c_int = 13; /* Permission denied */
 pub const EFAULT: c_int = 14; /* Bad address */
@@ -84,7 +85,6 @@ pub const ENOLCK: c_int = 37; /* No record locks available */
 pub const ENOSYS: c_int = 38; /* Function not implemented */
 pub const ENOTEMPTY: c_int = 39; /* Directory not empty */
 pub const ELOOP: c_int = 40; /* Too many symbolic links encountered */
-pub const EWOULDBLOCK: c_int = 41; /* Operation would block */
 pub const ENOMSG: c_int = 42; /* No message of desired type */
 pub const EIDRM: c_int = 43; /* Identifier removed */
 pub const ECHRNG: c_int = 44; /* Channel number out of range */
@@ -220,7 +220,7 @@ pub(crate) const STR_ERROR: [&str; 132] = [
     "Function not implemented",
     "Directory not empty",
     "Too many symbolic links encountered",
-    "Operation would block",
+    "Unknown error 41",
     "No message of desired type",
     "Identifier removed",
     "Channel number out of range",
