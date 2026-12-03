@@ -567,6 +567,16 @@ fn ret(value: isize) -> Result<isize> {
     }
 }
 
+unsafe extern "C" {
+    fn stafeto_eventfd(initval: c_uint, flags: c_int) -> c_int;
+}
+
+/// eventfd(2) over the layer: the descriptor, or the errno the layer gave.
+pub(crate) fn eventfd(initval: c_uint, flags: c_int) -> Result<c_int> {
+    // SAFETY: the call takes no pointers.
+    ret(unsafe { stafeto_eventfd(initval, flags) } as isize).map(|fd| fd as c_int)
+}
+
 mod epoll;
 mod ptrace;
 mod signal;
