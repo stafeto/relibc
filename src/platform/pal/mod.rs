@@ -412,6 +412,12 @@ pub trait Pal {
         os_specific: &mut OsSpecific,
     ) -> Result<pthread::OsTid, Errno>;
 
+    /// Runs the thread `rlct_clone` made, on platforms where the creator
+    /// enters the thread in its tables before the thread starts (stafeto);
+    /// the other platforms start the thread in `rlct_clone`.
+    #[cfg(stafeto)]
+    unsafe fn rlct_start(os_tid: pthread::OsTid) -> Result<(), Errno>;
+
     unsafe fn rlct_kill(os_tid: pthread::OsTid, signal: usize) -> Result<()>;
 
     fn current_os_tid() -> pthread::OsTid;

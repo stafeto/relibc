@@ -116,6 +116,13 @@ unsafe extern "C" {
     /// shim, then its four arguments) with the thread block `block`, in the
     /// TCB relibc made for it; returns its number (> 0).
     fn stafeto_thread_create(stack: *mut usize, block: *mut c_void) -> c_int;
+    /// Runs the thread `stafeto_thread_create` made stopped; a refusal has
+    /// rolled the thread back already.
+    fn stafeto_thread_start(id: c_int) -> c_int;
+    /// Enters and ends a critical section at the process's ceiling: relibc's
+    /// table of threads is taken inside one.
+    fn stafeto_section_enter();
+    fn stafeto_section_leave();
     /// The calling thread's number.
     fn stafeto_thread_id() -> c_int;
     /// Ends the calling thread; the layer takes its stack back once the
@@ -457,7 +464,7 @@ pub(crate) unsafe fn dlsym_global(
 const STAFETO_READ_MAX: usize = 1016;
 
 /// The version of the interface of the `stafeto_*` functions.
-const PLATFORM_INTERFACE: u64 = 25;
+const PLATFORM_INTERFACE: u64 = 26;
 
 /// The ABI word relibc and the layer must agree on: the size of the
 /// thread block in bits 0 to 15, its offset in the TCB in bits 16 to 31,
@@ -591,6 +598,24 @@ pub(crate) fn thread_started() {
             "relibc: the stafeto layer did not attach a new thread: errno {errno}"
         );
         Sys::exit(125);
+    }
+}
+
+/// A critical section at the process's ceiling, held while it lives: the
+/// holder of relibc's table of threads is not delayed by threads of a level
+/// below its waiters' (priority inversion on a lock that cannot inherit).
+pub(crate) struct Section;
+
+impl Section {
+    pub(crate) fn enter() -> Self {
+        unsafe { stafeto_section_enter() };
+        Section
+    }
+}
+
+impl Drop for Section {
+    fn drop(&mut self) {
+        unsafe { stafeto_section_leave() };
     }
 }
 
@@ -1378,6 +1403,10 @@ impl Pal for Sys {
                 thread_id: id as usize,
             }
         })
+    }
+
+    unsafe fn rlct_start(os_tid: crate::pthread::OsTid) -> Result<()> {
+        ret(unsafe { stafeto_thread_start(os_tid.thread_id as c_int) } as isize).map(|_| ())
     }
 
     unsafe fn rlct_kill(os_tid: crate::pthread::OsTid, signal: usize) -> Result<()> {

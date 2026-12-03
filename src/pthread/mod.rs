@@ -65,7 +65,7 @@ pub unsafe fn init() {
 //const FIRST_THREAD_IDX: usize = 1;
 
 pub unsafe fn terminate_from_main_thread() {
-    for tcb in OS_TID_TO_PTHREAD.lock().values() {
+    for tcb in thread_table().values() {
         let _ = unsafe { cancel(&(*tcb.0).pthread) };
     }
 }
@@ -89,9 +89,9 @@ pub struct Pthread {
     pub(crate) has_queued_cancelation: AtomicBool,
     pub(crate) has_enabled_cancelation: AtomicBool,
     pub(crate) flags: AtomicUsize,
-    /// 0 until the creator has put the thread in the table of threads: a
-    /// thread of a higher priority than its creator's waits for that before
-    /// it runs (it could end and be freed first).
+    /// 0 until the creator has put the thread in the table of threads. On
+    /// stafeto the creator does it before it starts the thread, so no thread
+    /// waits for it.
     pub(crate) registered: core::sync::atomic::AtomicU32,
 
     pub(crate) stack_base: *mut c_void,
@@ -170,8 +170,14 @@ pub(crate) unsafe fn create(
         redox_rt::signal::get_sigmask().expect("failed to obtain sigprocmask for caller");
 
     // Create a locked mutex, unlocked by the thread after it has started.
+    // stafeto: the creator waits for nothing of the new thread (the layer
+    // took the signal mask into the thread's block), so there is none.
+    #[cfg(not(stafeto))]
     let synchronization_mutex = unsafe { Mutex::locked(current_sigmask) };
+    #[cfg(not(stafeto))]
     let synchronization_mutex = &synchronization_mutex;
+    #[cfg(stafeto)]
+    let _ = current_sigmask;
 
     // A stack the application gave keeps its size: rounding it up to a page
     // would start the thread beyond the end of the memory it was given.
@@ -294,7 +300,10 @@ pub(crate) unsafe fn create(
         }
         push(0);
         push(0);
+        #[cfg(not(stafeto))]
         push(ptr::from_ref(synchronization_mutex) as usize);
+        #[cfg(stafeto)]
+        push(0);
         push(ptr::from_mut(new_tcb) as usize);
 
         push(arg as usize);
@@ -308,20 +317,44 @@ pub(crate) unsafe fn create(
         // gives it up itself when no thread comes of it.
         return Err(Errno(EAGAIN));
     };
-    core::mem::forget(stack_raii);
 
-    let _ = synchronization_mutex.lock();
+    // stafeto: the thread is made and stopped. The creator writes what the
+    // thread's entry needs (its number, its place in the table of threads,
+    // the registration) and only then runs it, so it waits for nothing of
+    // the new thread, whatever its level.
+    #[cfg(stafeto)]
+    {
+        let pthread = &raw const new_tcb.pthread as *mut _;
+        unsafe { new_tcb.pthread.os_tid.get().write(os_tid) };
+        thread_table().insert(os_tid, ForceSendSync(new_tcb));
+        new_tcb.pthread.registered.store(1, Ordering::SeqCst);
+        if let Err(errno) = unsafe { Sys::rlct_start(os_tid) } {
+            // The platform rolled the thread back and freed its TCB: take
+            // it out of the table again (the stack goes with `stack_raii`).
+            thread_table().remove(&os_tid);
+            return Err(errno);
+        }
+        core::mem::forget(stack_raii);
+        return Ok(pthread);
+    }
 
-    OS_TID_TO_PTHREAD
-        .lock()
-        .insert(os_tid, ForceSendSync(new_tcb));
+    #[cfg(not(stafeto))]
+    {
+        core::mem::forget(stack_raii);
 
-    // The thread may go on now.
-    let registered = &raw const new_tcb.pthread.registered;
-    unsafe { (*registered).store(1, Ordering::SeqCst) };
-    crate::sync::futex_wake(unsafe { &*registered }, 1);
+        let _ = synchronization_mutex.lock();
 
-    Ok(&raw const new_tcb.pthread as *mut _)
+        OS_TID_TO_PTHREAD
+            .lock()
+            .insert(os_tid, ForceSendSync(new_tcb));
+
+        // The thread may go on now.
+        let registered = &raw const new_tcb.pthread.registered;
+        unsafe { (*registered).store(1, Ordering::SeqCst) };
+        crate::sync::futex_wake(unsafe { &*registered }, 1);
+
+        Ok(&raw const new_tcb.pthread as *mut _)
+    }
 }
 
 /// A shim to wrap thread entry points in logic to set up TLS, for example
@@ -329,7 +362,7 @@ unsafe extern "C" fn new_thread_shim(
     entry_point: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
     arg: *mut c_void,
     tcb: *mut Tcb,
-    synchronization_mutex: *const Mutex<u64>,
+    #[cfg_attr(stafeto, allow(unused_variables))] synchronization_mutex: *const Mutex<u64>,
 ) -> ! {
     let tcb = unsafe { tcb.as_mut() }.expect("non-null TLS is required");
 
@@ -352,21 +385,20 @@ unsafe extern "C" fn new_thread_shim(
 
     unsafe { tcb.copy_masters() }.unwrap();
 
-    unsafe { tcb.pthread.os_tid.get().write(Sys::current_os_tid()) };
+    // stafeto: the creator wrote `os_tid` before it started the thread.
+    #[cfg(not(stafeto))]
+    unsafe {
+        tcb.pthread.os_tid.get().write(Sys::current_os_tid())
+    };
 
     // The thread's entry of signals, once its TLS is ready for a handler.
     #[cfg(stafeto)]
     crate::platform::sys::thread_started();
 
-    unsafe { (&*synchronization_mutex).manual_unlock() };
-
-    // The creator returns from pthread_create before the program's code of
-    // the new thread runs: the thread waits for the creator to register it.
-    // A thread of a higher priority still preempts the creator at once.
-    #[cfg(stafeto)]
-    while tcb.pthread.registered.load(Ordering::SeqCst) == 0 {
-        crate::sync::futex_wait(&tcb.pthread.registered, 0, None);
-    }
+    #[cfg(not(stafeto))]
+    unsafe {
+        (&*synchronization_mutex).manual_unlock()
+    };
 
     #[cfg(target_os = "redox")]
     {
@@ -404,8 +436,7 @@ fn standing(thread: &Pthread) -> Standing {
     if current_thread().is_some_and(|own| core::ptr::eq(own, thread)) {
         return Standing::Live;
     }
-    let live = OS_TID_TO_PTHREAD
-        .lock()
+    let live = thread_table()
         .values()
         .any(|tcb| core::ptr::eq(unsafe { &(*tcb.0).pthread }, thread));
     if live {
@@ -580,13 +611,8 @@ pub unsafe fn exit_current_thread(retval: Retval) -> ! {
         stack_size = 0;
     }
     if flags & PthreadFlags::DETACHED.bits() != 0 {
-        // A thread of a higher priority than its creator's may end before
-        // the creator put it in the table of threads: it waits for that
-        // before it is freed.
-        #[cfg(stafeto)]
-        while this.registered.load(Ordering::SeqCst) == 0 {
-            crate::sync::futex_wait(&this.registered, 0, None);
-        }
+        // stafeto: the creator entered the thread in the table of threads
+        // before it started it, so the thread ends without waiting for it.
         // When detached, the thread state no longer makes any sense, and can immediately be
         // deallocated.
         unsafe { dealloc_thread(this) };
@@ -609,7 +635,7 @@ unsafe fn dealloc_thread(thread: &Pthread) {
     }
     // TODO: How should this be handled on Linux?
     unsafe {
-        OS_TID_TO_PTHREAD.lock().remove(&thread.os_tid.get().read());
+        thread_table().remove(&thread.os_tid.get().read());
     }
     // The platform frees the TCB and the stack once the thread ended.
     #[cfg(stafeto)]
@@ -767,22 +793,61 @@ pub fn get_sched_param(thread: &Pthread) -> Result<(c_int, sched_param), Errno> 
 static OS_TID_TO_PTHREAD: Mutex<BTreeMap<OsTid, ForceSendSync<*mut Tcb>>> =
     Mutex::new(BTreeMap::new());
 
+type ThreadTable = BTreeMap<OsTid, ForceSendSync<*mut Tcb>>;
+
+/// The table of threads taken for a stretch of work. On stafeto the holder
+/// runs in a section at the process's ceiling (the lock cannot inherit a
+/// level, so the holder must not be delayed by threads below its waiters).
+struct TableGuard {
+    // Drops before the section.
+    guard: crate::sync::MutexGuard<'static, ThreadTable>,
+    #[cfg(stafeto)]
+    _section: crate::platform::sys::Section,
+}
+
+impl core::ops::Deref for TableGuard {
+    type Target = ThreadTable;
+    fn deref(&self) -> &ThreadTable {
+        &self.guard
+    }
+}
+
+impl core::ops::DerefMut for TableGuard {
+    fn deref_mut(&mut self) -> &mut ThreadTable {
+        &mut self.guard
+    }
+}
+
+fn thread_table() -> TableGuard {
+    #[cfg(stafeto)]
+    let section = crate::platform::sys::Section::enter();
+    TableGuard {
+        guard: OS_TID_TO_PTHREAD.lock(),
+        #[cfg(stafeto)]
+        _section: section,
+    }
+}
+
 /// fork on stafeto: the forking thread takes the lock of the table of
 /// threads, and lets it go in the parent; in the child, whose only thread
 /// is the forking one, the table keeps that thread alone.
 #[cfg(stafeto)]
 pub(crate) fn fork_lock() {
+    // The section ends in `fork_unlock_parent` or `fork_unlock_child`.
+    core::mem::forget(crate::platform::sys::Section::enter());
     unsafe { OS_TID_TO_PTHREAD.manual_lock() };
 }
 #[cfg(stafeto)]
 pub(crate) fn fork_unlock_parent() {
     unsafe { OS_TID_TO_PTHREAD.manual_unlock() };
+    drop(crate::platform::sys::Section);
 }
 #[cfg(stafeto)]
 pub(crate) fn fork_unlock_child() {
     unsafe { OS_TID_TO_PTHREAD.manual_unlock() };
     let own = Sys::current_os_tid();
-    OS_TID_TO_PTHREAD.lock().retain(|tid, _| *tid == own);
+    thread_table().retain(|tid, _| *tid == own);
+    drop(crate::platform::sys::Section);
 }
 
 #[derive(Clone, Copy)]
