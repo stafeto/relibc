@@ -65,6 +65,8 @@ pub unsafe fn init() {
 //const FIRST_THREAD_IDX: usize = 1;
 
 pub unsafe fn terminate_from_main_thread() {
+    // The table is held at the ceiling of the process while up to 127
+    // threads are asked to cancel: acceptable at the end of the process.
     for tcb in thread_table().values() {
         let _ = unsafe { cancel(&(*tcb.0).pthread) };
     }
@@ -326,14 +328,22 @@ pub(crate) unsafe fn create(
     {
         let pthread = &raw const new_tcb.pthread as *mut _;
         unsafe { new_tcb.pthread.os_tid.get().write(os_tid) };
-        thread_table().insert(os_tid, ForceSendSync(new_tcb));
+        // The table is held from the insertion to the end of the start, at
+        // the ceiling of the process: no walk of the table (the end of the
+        // process cancels the threads in it) meets the entry of a thread
+        // whose TCB a refused start has freed, the new thread cannot run
+        // ahead of the creator, and no handler leaves the stretch between
+        // the making and the start of the thread.
+        let mut table = thread_table();
+        table.insert(os_tid, ForceSendSync(new_tcb));
         new_tcb.pthread.registered.store(1, Ordering::SeqCst);
         if let Err(errno) = unsafe { Sys::rlct_start(os_tid) } {
             // The platform rolled the thread back and freed its TCB: take
-            // it out of the table again (the stack goes with `stack_raii`).
-            thread_table().remove(&os_tid);
+            // it out of the table (the stack goes with `stack_raii`).
+            table.remove(&os_tid);
             return Err(errno);
         }
+        drop(table);
         core::mem::forget(stack_raii);
         return Ok(pthread);
     }
