@@ -266,7 +266,8 @@ extern "C" fn helper(arg: *mut c_void) -> *mut c_void {
                             inner.overrun = inner
                                 .coalesced
                                 .saturating_add(count - 1)
-                                .min(i32::MAX as u64) as c_int;
+                                .min(i32::MAX as u64)
+                                as c_int;
                             inner.coalesced = 0;
                             timer.notices.fetch_add(1, Ordering::AcqRel);
                             drop(inner);
