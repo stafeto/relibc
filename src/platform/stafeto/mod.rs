@@ -89,6 +89,7 @@ unsafe extern "C" {
         offset: i64,
     ) -> isize;
     fn stafeto_munmap(addr: *mut c_void, len: usize) -> c_int;
+    fn stafeto_mremap(addr: *mut c_void, len: usize, new_len: usize, flags: c_int) -> isize;
     fn stafeto_mprotect(addr: *mut c_void, len: usize, prot: c_int) -> c_int;
     fn stafeto_msync(addr: *mut c_void, len: usize, flags: c_int) -> c_int;
     fn stafeto_map_check(addr: *const c_void, len: usize) -> c_int;
@@ -1374,9 +1375,15 @@ impl Pal for Sys {
         len: usize,
         new_len: usize,
         flags: c_int,
-        args: *mut c_void,
+        _args: *mut c_void,
     ) -> Result<*mut c_void> {
-        Err(Errno(ENOSYS))
+        // The layer moves or resizes the mappings of a memfd and answers ENOSYS for any other.
+        let address = unsafe { stafeto_mremap(addr, len, new_len, flags) };
+        if (-4095..0).contains(&address) {
+            Err(Errno((-address) as c_int))
+        } else {
+            Ok(address as *mut c_void)
+        }
     }
 
     unsafe fn mprotect(addr: *mut c_void, len: usize, prot: c_int) -> Result<()> {
