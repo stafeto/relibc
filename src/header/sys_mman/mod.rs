@@ -8,7 +8,7 @@ use crate::{
     header::{errno, fcntl, unistd},
     platform::{
         ERRNO, Pal, Sys,
-        types::{c_char, c_int, c_void, mode_t, off_t, size_t},
+        types::{c_char, c_int, c_uint, c_void, mode_t, off_t, size_t},
     },
 };
 
@@ -47,6 +47,19 @@ pub const POSIX_TYPED_MEM_ALLOCATE: c_int = 0x01;
 pub const POSIX_TYPED_MEM_ALLOCATE_CONTIG: c_int = 0x02;
 pub const POSIX_TYPED_MEM_MAP_ALLOCATABLE: c_int = 0x04;
 
+/// `memfd_create` flags (Linux's values).
+///
+/// Set `FD_CLOEXEC` on the new descriptor.
+pub const MFD_CLOEXEC: c_uint = 0x0001;
+/// Allow seals to be put on the file with `fcntl` `F_ADD_SEALS`.
+pub const MFD_ALLOW_SEALING: c_uint = 0x0002;
+/// Huge pages; the stafeto platform refuses it with `EINVAL`.
+pub const MFD_HUGETLB: c_uint = 0x0004;
+/// The file cannot be made executable, and `F_SEAL_EXEC` is set (implies `MFD_ALLOW_SEALING`).
+pub const MFD_NOEXEC_SEAL: c_uint = 0x0008;
+/// The file may be made executable.
+pub const MFD_EXEC: c_uint = 0x0010;
+
 pub const MCL_CURRENT: c_int = 1;
 pub const MCL_FUTURE: c_int = 2;
 
@@ -56,6 +69,25 @@ pub const POSIX_MADV_SEQUENTIAL: c_int = 2;
 pub const POSIX_MADV_WILLNEED: c_int = 3;
 pub const POSIX_MADV_WONTNEED: c_int = 4;
 pub const POSIX_MADV_DONTNEED: c_int = 4;
+
+/// Non-POSIX, see <https://man7.org/linux/man-pages/man2/memfd_create.2.html>.
+///
+/// Creates an anonymous file of size 0 in memory and returns a descriptor for it. `name` is
+/// only a label (at most 249 bytes). Upon error, returns `-1` with errno set.
+///
+/// # Safety
+/// `name` is a terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn memfd_create(name: *const c_char, flags: c_uint) -> c_int {
+    #[cfg(stafeto)]
+    let made = unsafe { crate::platform::sys::memfd_create(name, flags as c_int) };
+    #[cfg(not(stafeto))]
+    let made: Result<c_int, Errno> = {
+        let _ = (name, flags);
+        Err(Errno(errno::ENOSYS))
+    };
+    made.or_minus_one_errno()
+}
 
 /// Non-POSIX, see <https://www.man7.org/linux/man-pages/man2/madvise.2.html>.
 #[unsafe(no_mangle)]
