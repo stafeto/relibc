@@ -232,7 +232,11 @@ extern "C" fn helper(arg: *mut c_void) -> *mut c_void {
                     let count = if inner.interval > 0 {
                         let missed = (at - inner.next) / inner.interval;
                         inner.next += (missed + 1) * inner.interval;
-                        inner.overrun = missed.min(i32::MAX as u64) as c_int;
+                        // The overrun of a SIGEV_THREAD notice is set when the
+                        // notice is made (below).
+                        if timer.event.sigev_notify != SIGEV_THREAD {
+                            inner.overrun = missed.min(i32::MAX as u64) as c_int;
+                        }
                         missed.saturating_add(1)
                     } else {
                         inner.armed = false;
