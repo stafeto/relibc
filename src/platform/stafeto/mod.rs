@@ -53,6 +53,7 @@ unsafe extern "C" {
     fn stafeto_ftruncate(fd: c_int, length: off_t) -> c_int;
     fn stafeto_fsync(fd: c_int) -> c_int;
     fn stafeto_fdatasync(fd: c_int) -> c_int;
+    fn stafeto_flock(fd: c_int, operation: c_int) -> c_int;
     fn stafeto_sync() -> c_int;
     fn stafeto_grantpt(fd: c_int) -> c_int;
     fn stafeto_lseek(fd: c_int, offset: off_t, whence: c_int) -> off_t;
@@ -1014,7 +1015,7 @@ impl Pal for Sys {
     }
 
     fn flock(fd: c_int, operation: c_int) -> Result<()> {
-        Err(Errno(ENOSYS))
+        ret(unsafe { stafeto_flock(fd, operation) } as isize).map(|_| ())
     }
 
     fn fstatat(fildes: c_int, path: Option<CStr>, mut buf: Out<stat>, flags: c_int) -> Result<()> {
