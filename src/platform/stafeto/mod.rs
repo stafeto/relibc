@@ -585,6 +585,18 @@ pub(crate) fn eventfd(initval: c_uint, flags: c_int) -> Result<c_int> {
     ret(unsafe { stafeto_eventfd(initval, flags) } as isize).map(|fd| fd as c_int)
 }
 
+unsafe extern "C" {
+    fn stafeto_memfd_create(name: *const c_char, flags: c_int) -> c_int;
+}
+
+/// memfd_create(2) over the layer: the descriptor, or the errno the layer gave.
+///
+/// # Safety
+/// `name` is null or a terminated string.
+pub(crate) unsafe fn memfd_create(name: *const c_char, flags: c_int) -> Result<c_int> {
+    ret(unsafe { stafeto_memfd_create(name, flags) } as isize).map(|fd| fd as c_int)
+}
+
 mod epoll;
 mod ptrace;
 mod signal;
