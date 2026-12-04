@@ -22,7 +22,7 @@ use crate::{
         bits_sigset_t::sigset_t,
         errno::{EAGAIN, EBADF, ECANCELED, EINPROGRESS, EINTR, EINVAL, EIO, ESPIPE, ETIMEDOUT},
         fcntl::{F_GETFL, O_APPEND, O_DSYNC, O_SYNC, fcntl},
-        pthread::{pthread_create, pthread_detach},
+        pthread::{pthread_create, pthread_detach, pthread_key_create, pthread_setspecific},
         signal::{
             SIG_BLOCK, SIGEV_SIGNAL, SIGEV_THREAD, pthread_sigmask, sigevent, sigfillset, sigqueue,
             sigval,
@@ -180,9 +180,33 @@ pub(crate) unsafe fn notify_event(event: &sigevent) {
     unsafe { notify_event_counted(event, None) };
 }
 
+/// The key whose destructor lowers the count of live notices of a timer
+/// (`u64::MAX` when no key could be made).
+#[cfg(stafeto)]
+static NOTICE_KEY: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(u64::MAX);
+#[cfg(stafeto)]
+static NOTICE_ONCE: crate::sync::Once<()> = crate::sync::Once::new();
+
+#[cfg(stafeto)]
+extern "C" fn notice_ended(raw: *mut c_void) {
+    let counter = unsafe { alloc::sync::Arc::from_raw(raw.cast_const().cast::<AtomicU32>()) };
+    counter.fetch_sub(1, Ordering::AcqRel);
+}
+
+#[cfg(stafeto)]
+fn notice_key() -> u64 {
+    NOTICE_ONCE.call_once(|| {
+        let mut key = MaybeUninit::<crate::header::bits_threads::pthread_key_t>::uninit();
+        if unsafe { pthread_key_create(key.as_mut_ptr(), Some(notice_ended)) } == 0 {
+            NOTICE_KEY.store(unsafe { key.assume_init() } as u64, Ordering::Release);
+        }
+    });
+    NOTICE_KEY.load(Ordering::Acquire)
+}
+
 /// `notify_event` for a timer: `flight` counts the threads of its notices
-/// that have not ended (the caller raised it for this one; the thread, or a
-/// refused creation, lowers it).
+/// that have not ended (the caller raised it for this one; the thread's end,
+/// or a refused creation, lowers it).
 pub(crate) unsafe fn notify_event_counted(
     event: &sigevent,
     flight: Option<alloc::sync::Arc<AtomicU32>>,
@@ -200,10 +224,24 @@ pub(crate) unsafe fn notify_event_counted(
             Option<alloc::sync::Arc<AtomicU32>>,
         );
         extern "C" fn run(arg: *mut c_void) -> *mut c_void {
-            let call = unsafe { Box::from_raw(arg.cast::<Call>()) };
-            (call.0)(call.1);
-            if let Some(flight) = &call.2 {
-                flight.fetch_sub(1, Ordering::AcqRel);
+            let (function, value, flight) = *unsafe { Box::from_raw(arg.cast::<Call>()) };
+            // The count of the timer's live notices goes down when the thread
+            // ends, whether the function returns, calls pthread_exit or is
+            // cancelled: a destructor of a key does it, after the cleanup
+            // handlers.
+            let mut flight = flight;
+            if let Some(counter) = flight.take() {
+                let key = notice_key();
+                let raw = alloc::sync::Arc::into_raw(counter).cast::<c_void>();
+                if key != u64::MAX && unsafe { pthread_setspecific(key as _, raw) } == 0 {
+                    // The destructor owns it now.
+                } else {
+                    flight = Some(unsafe { alloc::sync::Arc::from_raw(raw.cast::<AtomicU32>()) });
+                }
+            }
+            function(value);
+            if let Some(counter) = flight {
+                counter.fetch_sub(1, Ordering::AcqRel);
             }
             ptr::null_mut()
         }

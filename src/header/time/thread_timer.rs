@@ -71,6 +71,9 @@ struct Inner {
     interval: u64,
     /// The expiries that came while the previous notice was not yet given.
     overrun: c_int,
+    /// SIGEV_THREAD: the expiries that came while a notice was still running;
+    /// the next notice takes them as its overrun.
+    coalesced: u64,
 }
 
 struct Timer {
@@ -85,14 +88,15 @@ struct Timer {
     epoch: AtomicU32,
     gone: AtomicBool,
     /// The threads of SIGEV_THREAD notices that have not ended. A thread
-    /// is made for each expiry and the helper may make them faster than
-    /// they run (they start on its processor, at its level): past
-    /// `MAX_NOTICES` the expiries count as overruns.
+    /// is made for an expiry and the helper may make them faster than
+    /// they run (they start on its processor, at its level): while
+    /// `MAX_NOTICES` are alive the expiries are coalesced into the overrun
+    /// of the next notice.
     notices: Arc<AtomicU32>,
 }
 
 /// The notice threads of one timer that may be alive together.
-const MAX_NOTICES: u32 = 4;
+const MAX_NOTICES: u32 = 1;
 
 unsafe impl Send for Timer {}
 unsafe impl Sync for Timer {}
@@ -246,14 +250,22 @@ extern "C" fn helper(arg: *mut c_void) -> *mut c_void {
                     if remote != 0 {
                         timer_fire(remote, count);
                     } else if timer.event.sigev_notify == SIGEV_THREAD {
-                        // The helper is the only maker of these threads.
+                        // The helper is the only maker of these threads. A
+                        // notice that is still running makes the expiries
+                        // that come meanwhile one: the next notice takes them
+                        // as its overrun, so the function never runs beside
+                        // itself and the notices stay in order.
+                        let mut inner = timer.inner.lock();
                         if timer.notices.load(Ordering::Acquire) >= MAX_NOTICES {
-                            let mut inner = timer.inner.lock();
-                            inner.overrun = inner
-                                .overrun
-                                .saturating_add(count.min(i32::MAX as u64) as c_int);
+                            inner.coalesced = inner.coalesced.saturating_add(count);
                         } else {
+                            inner.overrun = inner
+                                .coalesced
+                                .saturating_add(count - 1)
+                                .min(i32::MAX as u64) as c_int;
+                            inner.coalesced = 0;
                             timer.notices.fetch_add(1, Ordering::AcqRel);
+                            drop(inner);
                             unsafe {
                                 aio::notify_event_counted(&timer.event, Some(timer.notices.clone()))
                             };
@@ -311,6 +323,7 @@ pub fn create(clock: clockid_t, event: &sigevent) -> Result<timer_t, Errno> {
             next: 0,
             interval: 0,
             overrun: 0,
+            coalesced: 0,
         }),
         remote: AtomicUsize::new(0),
         epoch: AtomicU32::new(0),
@@ -447,6 +460,7 @@ pub fn settime(id: timer_t, flags: c_int, value: &itimerspec) -> Option<Result<i
         };
         inner.interval = to_ns(&value.it_interval);
         inner.overrun = 0;
+        inner.coalesced = 0;
         inner.armed = true;
     }
     let remote = timer.remote.load(Ordering::Acquire);
