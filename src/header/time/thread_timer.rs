@@ -26,7 +26,7 @@
 
 use super::timer_left::time_left;
 use crate::platform::sys::timer_fire;
-use alloc::{boxed::Box, vec::Vec};
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::{
     mem::MaybeUninit,
     ptr,
@@ -84,7 +84,15 @@ struct Timer {
     /// Counts the changes the helper must look at.
     epoch: AtomicU32,
     gone: AtomicBool,
+    /// The threads of SIGEV_THREAD notices that have not ended. A thread
+    /// is made for each expiry and the helper may make them faster than
+    /// they run (they start on its processor, at its level): past
+    /// `MAX_NOTICES` the expiries count as overruns.
+    notices: Arc<AtomicU32>,
 }
+
+/// The notice threads of one timer that may be alive together.
+const MAX_NOTICES: u32 = 4;
 
 unsafe impl Send for Timer {}
 unsafe impl Sync for Timer {}
@@ -237,6 +245,19 @@ extern "C" fn helper(arg: *mut c_void) -> *mut c_void {
                     let remote = timer.remote.load(Ordering::Acquire);
                     if remote != 0 {
                         timer_fire(remote, count);
+                    } else if timer.event.sigev_notify == SIGEV_THREAD {
+                        // The helper is the only maker of these threads.
+                        if timer.notices.load(Ordering::Acquire) >= MAX_NOTICES {
+                            let mut inner = timer.inner.lock();
+                            inner.overrun = inner
+                                .overrun
+                                .saturating_add(count.min(i32::MAX as u64) as c_int);
+                        } else {
+                            timer.notices.fetch_add(1, Ordering::AcqRel);
+                            unsafe {
+                                aio::notify_event_counted(&timer.event, Some(timer.notices.clone()))
+                            };
+                        }
                     } else {
                         unsafe { aio::notify_event(&timer.event) };
                     }
@@ -294,6 +315,7 @@ pub fn create(clock: clockid_t, event: &sigevent) -> Result<timer_t, Errno> {
         remote: AtomicUsize::new(0),
         epoch: AtomicU32::new(0),
         gone: AtomicBool::new(false),
+        notices: Arc::new(AtomicU32::new(0)),
     }));
     let id = (timer as usize | TAG) as timer_t;
     REGISTRY.lock().push(timer as usize);

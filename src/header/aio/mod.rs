@@ -177,6 +177,16 @@ fn state_of(cb: *const aiocb) -> &'static AtomicI32 {
 /// Tells of the end as a sigevent asks: a signal to the process, or the
 /// function of SIGEV_THREAD run in a thread of its own.
 pub(crate) unsafe fn notify_event(event: &sigevent) {
+    unsafe { notify_event_counted(event, None) };
+}
+
+/// `notify_event` for a timer: `flight` counts the threads of its notices
+/// that have not ended (the caller raised it for this one; the thread, or a
+/// refused creation, lowers it).
+pub(crate) unsafe fn notify_event_counted(
+    event: &sigevent,
+    flight: Option<alloc::sync::Arc<AtomicU32>>,
+) {
     if event.sigev_notify == SIGEV_SIGNAL && event.sigev_signo != 0 {
         sigqueue(getpid(), event.sigev_signo, event.sigev_value);
     }
@@ -184,12 +194,20 @@ pub(crate) unsafe fn notify_event(event: &sigevent) {
     if event.sigev_notify == SIGEV_THREAD
         && let Some(function) = event.sigev_notify_function
     {
+        type Call = (
+            extern "C" fn(sigval),
+            sigval,
+            Option<alloc::sync::Arc<AtomicU32>>,
+        );
         extern "C" fn run(arg: *mut c_void) -> *mut c_void {
-            let call = unsafe { Box::from_raw(arg.cast::<(extern "C" fn(sigval), sigval)>()) };
+            let call = unsafe { Box::from_raw(arg.cast::<Call>()) };
             (call.0)(call.1);
+            if let Some(flight) = &call.2 {
+                flight.fetch_sub(1, Ordering::AcqRel);
+            }
             ptr::null_mut()
         }
-        let call = Box::into_raw(Box::new((function, event.sigev_value)));
+        let call = Box::into_raw(Box::new((function, event.sigev_value, flight)));
         let mut thread = MaybeUninit::<pthread_t>::uninit();
         let made = unsafe {
             pthread_create(
@@ -202,7 +220,10 @@ pub(crate) unsafe fn notify_event(event: &sigevent) {
         if made == 0 {
             unsafe { pthread_detach(thread.assume_init()) };
         } else {
-            drop(unsafe { Box::from_raw(call) });
+            let call = unsafe { Box::from_raw(call) };
+            if let Some(flight) = &call.2 {
+                flight.fetch_sub(1, Ordering::AcqRel);
+            }
         }
     }
 }
