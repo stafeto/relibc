@@ -585,6 +585,46 @@ pub(crate) fn eventfd(initval: c_uint, flags: c_int) -> Result<c_int> {
     ret(unsafe { stafeto_eventfd(initval, flags) } as isize).map(|fd| fd as c_int)
 }
 
+unsafe extern "C" {
+    fn stafeto_timerfd_create(clock: c_int, flags: c_int) -> c_int;
+    fn stafeto_timerfd_settime(
+        fd: c_int,
+        flags: c_int,
+        new: *const itimerspec,
+        old: *mut itimerspec,
+    ) -> c_int;
+    fn stafeto_timerfd_gettime(fd: c_int, out: *mut itimerspec) -> c_int;
+}
+
+/// timerfd_create(2) over the layer: the descriptor, or the errno the layer gave.
+pub(crate) fn timerfd_create(clock: clockid_t, flags: c_int) -> Result<c_int> {
+    // SAFETY: the call takes no pointers.
+    ret(unsafe { stafeto_timerfd_create(clock as c_int, flags) } as isize).map(|fd| fd as c_int)
+}
+
+/// timerfd_settime(2) over the layer.
+///
+/// # Safety
+/// `new` is readable and `old` is null or writable.
+pub(crate) unsafe fn timerfd_settime(
+    fd: c_int,
+    flags: c_int,
+    new: *const itimerspec,
+    old: *mut itimerspec,
+) -> Result<()> {
+    // SAFETY: the caller's promise.
+    ret(unsafe { stafeto_timerfd_settime(fd, flags, new, old) } as isize).map(|_| ())
+}
+
+/// timerfd_gettime(2) over the layer.
+///
+/// # Safety
+/// `out` is writable.
+pub(crate) unsafe fn timerfd_gettime(fd: c_int, out: *mut itimerspec) -> Result<()> {
+    // SAFETY: the caller's promise.
+    ret(unsafe { stafeto_timerfd_gettime(fd, out) } as isize).map(|_| ())
+}
+
 mod epoll;
 mod ptrace;
 mod signal;
