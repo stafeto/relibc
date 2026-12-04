@@ -1,0 +1,16 @@
+# Non-POSIX spec: https://man7.org/linux/man-pages/man2/signalfd.2.html
+include_guard = "_RELIBC_SYS_SIGNALFD_H"
+after_includes = """
+#include <stdint.h> // for uint8_t, uint16_t, uint32_t, uint64_t
+#include <bits/sigset-t.h> // for sigset_t
+"""
+language = "C"
+style = "Tag"
+no_includes = true
+cpp_compat = true
+
+[enum]
+prefix_with_name = true
+
+[export]
+include = ["signalfd_siginfo"]

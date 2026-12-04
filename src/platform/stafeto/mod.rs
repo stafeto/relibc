@@ -626,6 +626,19 @@ pub(crate) unsafe fn timerfd_gettime(fd: c_int, out: *mut itimerspec) -> Result<
 }
 
 unsafe extern "C" {
+    fn stafeto_signalfd(fd: c_int, mask: *const sigset_t, flags: c_int) -> c_int;
+}
+
+/// signalfd(2) over the layer: the descriptor, or the errno the layer gave.
+///
+/// # Safety
+/// `mask` is readable.
+pub(crate) unsafe fn signalfd(fd: c_int, mask: *const sigset_t, flags: c_int) -> Result<c_int> {
+    // SAFETY: the caller's promise.
+    ret(unsafe { stafeto_signalfd(fd, mask, flags) } as isize).map(|fd| fd as c_int)
+}
+
+unsafe extern "C" {
     fn stafeto_memfd_create(name: *const c_char, flags: c_int) -> c_int;
 }
 

@@ -169,6 +169,7 @@ pub mod sys_select;
 pub mod sys_sem;
 // TODO: sys/sem.h
 pub mod sys_shm;
+pub mod sys_signalfd;
 pub mod sys_socket;
 pub mod sys_stat;
 pub mod sys_statvfs;
