@@ -152,9 +152,9 @@ where
     F1: Fn(&AtomicInt) -> AttemptStatus,
     F2: Fn(&AtomicInt) -> AttemptStatus,
 {
-    // First, try spinning for really short durations. On stafeto, which
-    // runs on one processor, the holder cannot make progress while this
-    // thread spins: wait at once.
+    // First, try spinning for really short durations. On stafeto the holder
+    // can be a thread that this one preempted, and a spin would not let it
+    // run: wait at once.
     #[cfg(not(stafeto))]
     for _ in 0..999 {
         core::hint::spin_loop();
