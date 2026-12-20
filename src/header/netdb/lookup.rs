@@ -365,24 +365,24 @@ fn parse_revdns_answer(data: &[u8]) -> Vec<u8> {
     output
 }
 
+/// The address of a dotted quad: four fields of one to three decimal digits,
+/// each at most 255. Any other text (a name of four labels such as
+/// `logs.eu-central-1.amazonaws.com` included) is `None`, so that it goes to
+/// the name server.
 pub fn parse_ipv4_string(ip_string: &str) -> Option<u32> {
-    let dns_vec: Vec<u8> = ip_string
-        .trim()
-        .split('.')
-        .map(|octet| octet.parse::<u8>().unwrap_or(0))
-        .collect();
-
-    if dns_vec.len() != 4 {
+    let mut octets = [0u8; 4];
+    let mut fields = ip_string.trim().split('.');
+    for octet in &mut octets {
+        let field = fields.next()?;
+        if field.is_empty() || field.len() > 3 || !field.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        *octet = field.parse::<u8>().ok()?;
+    }
+    if fields.next().is_some() {
         return None;
     }
-
-    let mut dns_arr = [0u8; 4];
-
-    for (i, octet) in dns_vec.iter().enumerate() {
-        dns_arr[i] = *octet;
-    }
-
-    Some(u32::from_ne_bytes(dns_arr))
+    Some(u32::from_ne_bytes(octets))
 }
 
 #[cfg(test)]
@@ -390,7 +390,28 @@ mod tests {
     use alloc::str;
     use core::ffi::CStr;
 
-    use super::parse_revdns_answer;
+    use super::{parse_ipv4_string, parse_revdns_answer};
+
+    #[test]
+    fn a_name_of_four_labels_is_no_address() {
+        assert_eq!(parse_ipv4_string("logs.eu-central-1.amazonaws.com"), None);
+        assert_eq!(parse_ipv4_string("a.b.c.d"), None);
+        assert_eq!(parse_ipv4_string("1.2.3.x"), None);
+        assert_eq!(parse_ipv4_string("1.2.3.256"), None);
+        assert_eq!(parse_ipv4_string("1.2.3"), None);
+        assert_eq!(parse_ipv4_string("1.2.3.4.5"), None);
+        assert_eq!(parse_ipv4_string("1..3.4"), None);
+        assert_eq!(parse_ipv4_string("+1.2.3.4"), None);
+        assert_eq!(
+            parse_ipv4_string(" 10.1.2.3 "),
+            Some(u32::from_ne_bytes([10, 1, 2, 3]))
+        );
+        assert_eq!(parse_ipv4_string("0.0.0.0"), Some(0));
+        assert_eq!(
+            parse_ipv4_string("255.255.255.255"),
+            Some(u32::from_ne_bytes([255; 4]))
+        );
+    }
 
     // Actual response from a query
     const DNS_GOOGLE: &[u8] = &[3, 100, 110, 115, 6, 103, 111, 111, 103, 108, 101, 0];
