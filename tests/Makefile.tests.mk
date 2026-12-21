@@ -177,6 +177,7 @@ EXPECT_NAMES=\
 	time/strftime \
 	time/strftime_flags \
 	time/strptime \
+	time/strptime_forms \
 	time/time \
 	time/timegm \
 	time/timer \
