@@ -33,7 +33,7 @@ pub(crate) const PATH_BUF: usize = PATH_MAX;
 /// stafeto: the longest path the layer takes with its terminator
 /// (`proto_fs::MAX_PATH` and one), which `pathconf(_PC_PATH_MAX)` says.
 #[cfg(stafeto)]
-pub const LAYER_PATH_MAX: usize = 512;
+pub(crate) const LAYER_PATH_MAX: usize = 512;
 /// Maximum length of the arguments of the exec functions with the
 /// environment: the stafeto layer takes 64 KiB of strings and pointers of
 /// `argv` and `envp` (proto_loader::ARG_MAX); limits.h defines the same
@@ -43,11 +43,11 @@ pub const ARG_MAX: usize = 131072;
 /// stafeto: the strings and pointers of `argv` and `envp` the layer takes
 /// (`proto_loader::ARG_MAX`), which `sysconf(_SC_ARG_MAX)` says.
 #[cfg(stafeto)]
-pub const LAYER_ARG_MAX: usize = 65536;
+pub(crate) const LAYER_ARG_MAX: usize = 65536;
 /// stafeto: the supplementary groups of a process record, which
 /// `sysconf(_SC_NGROUPS_MAX)` says.
 #[cfg(stafeto)]
-pub const LAYER_NGROUPS_MAX: usize = 16;
+pub(crate) const LAYER_NGROUPS_MAX: usize = 16;
 /// Maximum number of simultaneous supplementary group IDs per process.
 pub const NGROUPS_MAX: usize = 32;
 /// Maximum number of `iovec` structures that one process has available for
@@ -198,7 +198,7 @@ pub const PIPE_BUF: c_long = 512;
 /// which `pathconf(_PC_PIPE_BUF)` says; the layer joins the parts of a
 /// `writev` that fit it into one write.
 #[cfg(stafeto)]
-pub const LAYER_PIPE_ATOMIC: c_long = 512;
+pub(crate) const LAYER_PIPE_ATOMIC: c_long = 512;
 /// Minimum number of bits needed to represent, as a signed integer value, the
 /// maximum size of a regular file allowed in the specified directory.
 pub const FILESIZEBITS: c_long = 64;
