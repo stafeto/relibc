@@ -2,9 +2,10 @@
 //!
 //! See <https://pubs.opengroup.org/onlinepubs/9799919799/basedefs/arpa_inet.h.html>.
 
+use alloc::{format, string::String};
 use core::{
     ptr, slice,
-    str::{self, FromStr},
+    str,
 };
 
 use crate::{
@@ -12,13 +13,12 @@ use crate::{
     header::{
         bits_arpainet::ntohl,
         errno::{EAFNOSUPPORT, ENOSPC},
-        netinet_in::{INADDR_NONE, in_addr, in_addr_t, in6_addr},
+        netinet_in::{INADDR_NONE, in_addr, in_addr_t},
         sys_socket::{
             constants::{AF_INET, AF_INET6},
             socklen_t,
         },
     },
-    io::Write,
     platform::{
         self,
         types::{c_char, c_int, c_void},
@@ -234,27 +234,188 @@ pub unsafe extern "C" fn inet_ntop(
     dst: *mut c_char,
     size: socklen_t,
 ) -> *const c_char {
-    if af != AF_INET {
-        platform::ERRNO.set(EAFNOSUPPORT);
-        ptr::null()
-    } else if size < 16 {
-        platform::ERRNO.set(ENOSPC);
-        ptr::null()
+    let text = if af == AF_INET {
+        let a = unsafe { slice::from_raw_parts(src.cast::<u8>(), 4) };
+        format!("{}.{}.{}.{}", a[0], a[1], a[2], a[3])
+    } else if af == AF_INET6 {
+        let a = unsafe { slice::from_raw_parts(src.cast::<u8>(), 16) };
+        ntop6(a)
     } else {
-        let s_addr = unsafe {
-            slice::from_raw_parts(
-                ptr::from_ref(&(*(src.cast::<in_addr>())).s_addr).cast::<u8>(),
-                4,
-            )
-        };
-        let mut w = platform::StringWriter(dst, size as usize);
-        let _ = write!(
-            w,
-            "{}.{}.{}.{}\0",
-            s_addr[0], s_addr[1], s_addr[2], s_addr[3]
-        );
-        dst
+        platform::ERRNO.set(EAFNOSUPPORT);
+        return ptr::null();
+    };
+    if text.len() >= size as usize {
+        platform::ERRNO.set(ENOSPC);
+        return ptr::null();
     }
+    unsafe {
+        ptr::copy_nonoverlapping(text.as_ptr(), dst.cast::<u8>(), text.len());
+        *dst.add(text.len()) = 0;
+    }
+    dst
+}
+
+/// The text of an IPv6 address: eight groups of hexadecimal digits, the
+/// longest run of zero groups (two or more) as `::`, and a dotted tail for
+/// an IPv4-mapped address.
+fn ntop6(a: &[u8]) -> String {
+    let group = |i: usize| u16::from(a[2 * i]) << 8 | u16::from(a[2 * i + 1]);
+    let mut text = if a[..10].iter().all(|&b| b == 0) && a[10] == 0xff && a[11] == 0xff {
+        format!(
+            "{:x}:{:x}:{:x}:{:x}:{:x}:{:x}:{}.{}.{}.{}",
+            group(0),
+            group(1),
+            group(2),
+            group(3),
+            group(4),
+            group(5),
+            a[12],
+            a[13],
+            a[14],
+            a[15]
+        )
+    } else {
+        format!(
+            "{:x}:{:x}:{:x}:{:x}:{:x}:{:x}:{:x}:{:x}",
+            group(0),
+            group(1),
+            group(2),
+            group(3),
+            group(4),
+            group(5),
+            group(6),
+            group(7)
+        )
+    }
+    .into_bytes();
+    // Replace the longest match of (^0|:)[:0]{2,} by "::".
+    let (mut best, mut max) = (0, 2);
+    for i in 0..text.len() {
+        if i != 0 && text[i] != b':' {
+            continue;
+        }
+        let run = text[i..].iter().take_while(|&&b| b == b':' || b == b'0').count();
+        if run > max {
+            best = i;
+            max = run;
+        }
+    }
+    if max > 3 {
+        text[best] = b':';
+        text[best + 1] = b':';
+        text.drain(best + 2..best + max);
+    }
+    String::from_utf8(text).unwrap_or_default()
+}
+
+/// Reads the byte at `i` of the NUL-terminated string `s`.
+unsafe fn at(s: *const u8, i: usize) -> u8 {
+    unsafe { *s.add(i) }
+}
+
+/// Four decimal fields of one to three digits, without a leading zero
+/// and up to 255; nothing after the last field.
+unsafe fn pton4(mut s: *const u8, out: &mut [u8]) -> bool {
+    let mut octets = [0u8; 4];
+    for i in 0..4 {
+        let mut v = 0u32;
+        let mut j = 0;
+        while j < 3 && unsafe { at(s, j) }.is_ascii_digit() {
+            v = 10 * v + u32::from(unsafe { at(s, j) } - b'0');
+            j += 1;
+        }
+        if j == 0 || (j > 1 && unsafe { at(s, 0) } == b'0') || v > 255 {
+            return false;
+        }
+        octets[i] = v as u8;
+        let end = unsafe { at(s, j) };
+        if end == 0 && i == 3 {
+            out.copy_from_slice(&octets);
+            return true;
+        }
+        if end != b'.' {
+            return false;
+        }
+        s = unsafe { s.add(j + 1) };
+    }
+    false
+}
+
+/// Groups of one to four hexadecimal digits split by single colons, one
+/// `::` that stands for the missing zero groups, and an optional dotted
+/// IPv4 address for the last two groups.
+unsafe fn pton6(mut s: *const u8, out: &mut [u8]) -> bool {
+    let mut ip = [0u16; 8];
+    let mut brk: isize = -1;
+    let mut need_v4 = false;
+    if unsafe { at(s, 0) } == b':' {
+        s = unsafe { s.add(1) };
+        if unsafe { at(s, 0) } != b':' {
+            return false;
+        }
+    }
+    let mut i: usize = 0;
+    loop {
+        if unsafe { at(s, 0) } == b':' && brk < 0 {
+            brk = i as isize;
+            ip[i & 7] = 0;
+            s = unsafe { s.add(1) };
+            if unsafe { at(s, 0) } == 0 {
+                break;
+            }
+            if i == 7 {
+                return false;
+            }
+            i += 1;
+            continue;
+        }
+        let mut v = 0u32;
+        let mut j = 0;
+        while j < 4
+            && let Some(d) = char::from(unsafe { at(s, j) }).to_digit(16)
+        {
+            v = 16 * v + d;
+            j += 1;
+        }
+        if j == 0 {
+            return false;
+        }
+        ip[i & 7] = v as u16;
+        let end = unsafe { at(s, j) };
+        if end == 0 && (brk >= 0 || i == 7) {
+            break;
+        }
+        if i == 7 {
+            return false;
+        }
+        if end != b':' {
+            if end != b'.' || (i < 6 && brk < 0) {
+                return false;
+            }
+            need_v4 = true;
+            i += 1;
+            ip[i & 7] = 0;
+            break;
+        }
+        s = unsafe { s.add(j + 1) };
+        i += 1;
+    }
+    if brk >= 0 {
+        let brk = brk as usize;
+        let tail = i + 1 - brk;
+        ip.copy_within(brk..brk + tail, brk + 7 - i);
+        for slot in &mut ip[brk..brk + 7 - i] {
+            *slot = 0;
+        }
+    }
+    for (j, w) in ip.iter().enumerate() {
+        out[2 * j] = (w >> 8) as u8;
+        out[2 * j + 1] = *w as u8;
+    }
+    if need_v4 {
+        return unsafe { pton4(s, &mut out[12..]) };
+    }
+    true
 }
 
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/inet_ntop.html>.
@@ -264,115 +425,13 @@ pub unsafe extern "C" fn inet_ntop(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn inet_pton(af: c_int, src: *const c_char, dst: *mut c_void) -> c_int {
     if af == AF_INET {
-        let s_addr = unsafe {
-            slice::from_raw_parts_mut(
-                ptr::from_mut(&mut (*dst.cast::<in_addr>()).s_addr).cast::<u8>(),
-                4,
-            )
-        };
-        let src_cstr = unsafe { CStr::from_ptr(src) };
-        let mut octets = unsafe { str::from_utf8_unchecked(src_cstr.to_bytes()).split('.') };
-        for part in s_addr.iter_mut().take(4) {
-            if let Some(n) = octets
-                .next()
-                .filter(|x| x.len() <= 3)
-                .and_then(|x| u8::from_str(x).ok())
-            {
-                *part = n;
-            } else {
-                return 0;
-            }
-        }
-        if octets.next().is_none() {
-            1 // Success
-        } else {
-            0
-        }
-    } else if af == AF_INET6 {
-        let src_str = unsafe { str::from_utf8_unchecked(CStr::from_ptr(src).to_bytes()) };
-        let mut chunks = vec![src_str];
-        let colons = src_str.bytes().filter(|&c| c == b':').count();
-        if !(2..=7).contains(&colons) {
-            return 0;
-        }
-        let dots = src_str.bytes().filter(|&c| c == b'.').count();
-        if dots != 0 && dots != 3 {
-            return 0;
-        }
-        let double_colon = src_str.find("::");
-        if colons < 2
-            || double_colon.is_some() && ((dots == 0 && colons > 7) || (dots == 3 && colons > 6))
-            || double_colon.is_none() && ((dots == 0 && colons != 7) || (dots == 3 && colons != 6))
-        {
-            return 0;
-        }
-        if dots == 3
-            && let Some(first_dot) = src_str.find('.')
-            && let Some(last_colon) = src_str.find(':')
-            && last_colon > first_dot
-        {
-            return 0;
-        }
-        if let Some(first) = src_str.find("::")
-            && let Some(last) = src_str.rfind("::")
-        {
-            // :: is allowed only once
-            if first != last {
-                return 0;
-            }
-            chunks = vec![&src_str[..first], &src_str[(first + 2)..]]
-        }
-
-        let s6_addr = unsafe {
-            slice::from_raw_parts_mut(
-                ptr::from_mut(&mut (*dst.cast::<in6_addr>()).s6_addr).cast::<u16>(),
-                8,
-            )
-        };
-        s6_addr.iter_mut().for_each(|w| *w = 0);
-
-        for (count, &chunk) in chunks
-            .iter()
-            .enumerate()
-            .filter(|&(_, &chunk)| !chunk.is_empty())
-        {
-            let mut parts = s6_addr
-                .iter_mut()
-                .skip(count * (8 - chunk.split(':').count() - dots / 3));
-            let mut words = chunk.split(':');
-            while let Some(word) = words.next()
-                && let Some(part) = parts.next()
-            {
-                if word.is_empty() {
-                    break;
-                } else if word.len() <= 4
-                    && let Some(n) = u16::from_str_radix(word, 16).ok()
-                {
-                    *part = n.to_be();
-                } else if word.contains('.') {
-                    let bytes =
-                        unsafe { slice::from_raw_parts_mut(ptr::from_mut(part).cast::<u8>(), 4) };
-                    let mut octets = word.split('.');
-                    for byte in bytes {
-                        if let Some(octet) = octets.next() {
-                            if octet.len() > 1 && octet.starts_with('0') {
-                                return 0;
-                            }
-                            if let Ok(value) = u8::from_str(octet) {
-                                *byte = value
-                            } else {
-                                return 0;
-                            }
-                        }
-                    }
-                } else {
-                    return 0;
-                }
-            }
-        }
-        1 // Success
-    } else {
-        platform::ERRNO.set(EAFNOSUPPORT);
-        -1
+        let out = unsafe { slice::from_raw_parts_mut(dst.cast::<u8>(), 4) };
+        return unsafe { pton4(src.cast::<u8>(), out) } as c_int;
     }
+    if af == AF_INET6 {
+        let out = unsafe { slice::from_raw_parts_mut(dst.cast::<u8>(), 16) };
+        return unsafe { pton6(src.cast::<u8>(), out) } as c_int;
+    }
+    platform::ERRNO.set(EAFNOSUPPORT);
+    -1
 }
