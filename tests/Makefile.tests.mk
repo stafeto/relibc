@@ -70,6 +70,7 @@ EXPECT_NAMES=\
 	features \
 	fnmatch \
 	fnmatch_musl \
+	wordexp_arith \
 	glob \
 	iso646 \
 	libgen \
