@@ -36,6 +36,8 @@ pub const REG_NEWLINE: c_int = 8;
 pub const REG_NOTBOL: c_int = 16;
 pub const REG_NOTEOL: c_int = 32;
 pub const REG_MINIMAL: c_int = 64;
+/// The BSD extension: the search covers `pmatch[0].rm_so` up to `pmatch[0].rm_eo`.
+pub const REG_STARTEND: c_int = 128;
 
 pub const REG_NOMATCH: c_int = 1;
 pub const REG_BADPAT: c_int = 2;
@@ -112,7 +114,18 @@ pub unsafe extern "C" fn regexec(
     // because why not?
     let flags = regex.cflags | eflags;
 
-    let input = unsafe { slice::from_raw_parts(input.cast::<u8>(), strlen(input)) };
+    let mut begin = 0;
+    let len = if eflags & REG_STARTEND == REG_STARTEND && !pmatch.is_null() {
+        let (so, eo) = unsafe { ((*pmatch).rm_so, (*pmatch).rm_eo) };
+        if so > eo {
+            return REG_NOMATCH;
+        }
+        begin = so;
+        eo
+    } else {
+        unsafe { strlen(input) }
+    };
+    let input = unsafe { slice::from_raw_parts(input.cast::<u8>(), len) };
     let branches = unsafe { &*(regex.ptr.cast::<Tree>()) };
 
     let matches = PosixRegex::new(Cow::Borrowed(branches))
@@ -120,6 +133,7 @@ pub unsafe extern "C" fn regexec(
         .newline(flags & REG_NEWLINE == REG_NEWLINE)
         .no_start(flags & REG_NOTBOL == REG_NOTBOL)
         .no_end(flags & REG_NOTEOL == REG_NOTEOL)
+        .start_at(begin)
         .matches(input, Some(1));
 
     if !matches.is_empty() && eflags & REG_NOSUB != REG_NOSUB && !pmatch.is_null() && nmatch > 0 {
