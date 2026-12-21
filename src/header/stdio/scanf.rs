@@ -1,519 +1,888 @@
-use super::reader::Reader;
+//! The scanf family: `fscanf`, `sscanf`, `fwscanf` and `swscanf` with their
+//! `v` forms.
+//!
+//! The conversions follow the vfscanf of musl 1.2.5 (MIT licence, Copyright
+//! 2005-2020 Rich Felker, et al.): the scan reads one character at a time
+//! and pushes back the one it does not use, so that what the stream holds
+//! after a call is exactly what the call did not consume. A conversion that
+//! fails gives its count of characters back to zero, which is how the
+//! caller tells a matching failure from a match.
+
 use crate::{
-    c_str::Kind,
-    header::stdio::printf::IntKind,
-    platform::types::{
-        c_char, c_double, c_float, c_int, c_long, c_longlong, c_short, c_uchar, c_uint, c_ulong,
-        c_ulonglong, c_ushort, c_void, intmax_t, ptrdiff_t, size_t, ssize_t, uintmax_t, wchar_t,
+    header::{errno::ERANGE, stdio::FILE, stdlib},
+    platform::{
+        self,
+        types::{c_char, c_int, c_void, wchar_t},
     },
 };
-use alloc::{string::String, vec::Vec};
-use core::{ffi::VaList as va_list, iter::Peekable};
+use alloc::{string::{String, ToString}, vec::Vec};
+use core::ffi::VaList as va_list;
 
-#[derive(PartialEq, Eq)]
-enum CharKind {
-    Ascii,
-    Wide,
+/// Characters of the input, one at a time, with one pushed back.
+pub trait Source {
+    /// The next character; `None` at the end of the input.
+    fn get(&mut self) -> Option<u32>;
+    /// Puts back the character `get` returned last.
+    fn unget(&mut self, c: u32);
 }
 
-fn next_char<T: Kind>(lar: &mut Peekable<Reader<'_, T>>) -> Result<char, c_int> {
-    if let Some(c) = lar.next().transpose()? {
-        char::try_from(c.into()).map_err(|_| -1)
-    } else {
-        Ok('\0')
-    }
-}
+/// A narrow stream, read by bytes. The stream is locked by the caller.
+pub struct ByteStream<'a>(pub &'a mut FILE);
 
-macro_rules! wc_as_char {
-    ($c:ident) => {
-        char::try_from($c.into()).map_err(|_| -1)?
-    };
-}
-
-#[expect(clippy::cast_lossless)] // not all users of `parse_type!` are lossless
-pub unsafe fn inner_scanf<T: Kind>(
-    mut r: Reader<T>,
-    format: Reader<T>,
-    mut ap: va_list,
-) -> Result<c_int, c_int> {
-    let mut matched = 0;
-    let mut character: char = '\0';
-    let mut skip_read = false;
-    let mut count = 0;
-    let mut format = format.peekable();
-
-    macro_rules! read {
-        () => {{
-            match r.next() {
-                None => false,
-                Some(Ok(b)) => {
-                    character = wc_as_char!(b);
-                    count += 1;
-                    true
-                }
-                Some(Err(x)) => return Err(x),
-            }
-        }};
-    }
-
-    macro_rules! maybe_read {
-        () => {
-            maybe_read!(inner false);
-        };
-        (noreset) => {
-            maybe_read!(inner);
-        };
-        (inner $($placeholder:expr)*) => {
-            if !skip_read && !read!() {
-                match matched {
-                    0 => return Ok(-1),
-                    a => return Ok(a),
-                }
-            }
-            $(else {
-                // Hacky way of having this optional
-                skip_read = $placeholder;
-            })*
+impl Source for ByteStream<'_> {
+    fn get(&mut self) -> Option<u32> {
+        match unsafe { super::getc_raw(&raw mut *self.0) } {
+            super::EOF => None,
+            byte => Some(byte as u32),
         }
     }
 
-    while format.peek().is_some() {
-        let mut c = next_char(&mut format)?;
+    fn unget(&mut self, c: u32) {
+        self.0.push_unget(c as u8);
+    }
+}
 
-        if c == ' ' {
-            maybe_read!(noreset);
+/// A wide stream, read by the characters of its UTF-8 text.
+pub struct WideStream<'a>(pub &'a mut FILE);
 
-            while (character).is_whitespace() {
-                if !read!() {
-                    return Ok(matched);
-                }
+impl Source for WideStream<'_> {
+    fn get(&mut self) -> Option<u32> {
+        match unsafe { crate::header::wchar::fgetwc_unlocked(&raw mut *self.0) } {
+            crate::header::wctype::WEOF => None,
+            wc => Some(wc as u32),
+        }
+    }
+
+    fn unget(&mut self, c: u32) {
+        let mut utf8 = [0u8; 4];
+        let text = char::from_u32(c)
+            .unwrap_or(char::REPLACEMENT_CHARACTER)
+            .encode_utf8(&mut utf8);
+        // The bytes come back last first, so that the first one is read first.
+        for &byte in text.as_bytes().iter().rev() {
+            self.0.push_unget(byte);
+        }
+    }
+}
+
+/// A string of bytes in memory, for `sscanf`.
+pub struct Bytes<'a> {
+    bytes: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Bytes<'a> {
+    pub fn new(bytes: &'a [u8]) -> Self {
+        Bytes { bytes, at: 0 }
+    }
+}
+
+impl Source for Bytes<'_> {
+    fn get(&mut self) -> Option<u32> {
+        let c = *self.bytes.get(self.at)?;
+        self.at += 1;
+        Some(u32::from(c))
+    }
+
+    fn unget(&mut self, _: u32) {
+        self.at -= 1;
+    }
+}
+
+/// A string of wide characters in memory, for `swscanf`.
+pub struct WideChars<'a> {
+    chars: &'a [wchar_t],
+    at: usize,
+}
+
+impl<'a> WideChars<'a> {
+    pub fn new(chars: &'a [wchar_t]) -> Self {
+        WideChars { chars, at: 0 }
+    }
+}
+
+impl Source for WideChars<'_> {
+    fn get(&mut self) -> Option<u32> {
+        let c = *self.chars.get(self.at)?;
+        self.at += 1;
+        Some(c as u32)
+    }
+
+    fn unget(&mut self, _: u32) {
+        self.at -= 1;
+    }
+}
+
+/// The widths of the integers a conversion stores, and the floats.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Size {
+    Char,
+    Short,
+    Default,
+    Long,
+    LongDouble,
+    LongLong,
+}
+
+enum Fail {
+    /// The input ended before the first conversion matched.
+    Input,
+    /// The input does not match.
+    Match,
+    /// The format is wrong.
+    Format,
+}
+
+fn is_space(c: u32, wide: bool) -> bool {
+    match c {
+        0x20 | 0x09..=0x0d => true,
+        0..=0x7f => false,
+        _ => wide && char::from_u32(c).is_some_and(char::is_whitespace),
+    }
+}
+
+fn digit_value(c: Option<u32>) -> u32 {
+    match c {
+        Some(c @ 0x30..=0x39) => c - 0x30,
+        Some(c @ 0x41..=0x5a) => c - 0x41 + 10,
+        Some(c @ 0x61..=0x7a) => c - 0x61 + 10,
+        _ => 255,
+    }
+}
+
+/// The digits of the mantissa of a floating-point number, up to a limit: a
+/// longer number keeps its first digits, the count of the integer digits
+/// left out (a power of the base) and whether a nonzero digit was left out.
+struct Mantissa {
+    text: String,
+    nonzero: bool,
+    int_dropped: i64,
+    sticky: bool,
+}
+
+/// The most digits of a mantissa the text keeps (the digits that bear on
+/// the rounding of a binary128 number are fewer than 11600).
+const MANTISSA_DIGITS: usize = 20000;
+
+impl Mantissa {
+    fn new() -> Self {
+        Mantissa {
+            text: String::new(),
+            nonzero: false,
+            int_dropped: 0,
+            sticky: false,
+        }
+    }
+
+    fn digit(&mut self, d: u8, after_radix: bool) {
+        if d != b'0' {
+            self.nonzero = true;
+        }
+        // Zeros before the first digit that is not zero and before the
+        // point change nothing.
+        if !self.nonzero && !after_radix {
+            return;
+        }
+        if self.text.len() < MANTISSA_DIGITS {
+            self.text.push(char::from(d));
+        } else {
+            if !after_radix {
+                self.int_dropped += 1;
             }
+            if d != b'0' {
+                self.sticky = true;
+            }
+        }
+    }
 
-            skip_read = true;
-        } else if c != '%' {
-            maybe_read!();
-            if c != character {
-                return Ok(matched);
+    fn radix(&mut self) {
+        if self.text.len() < MANTISSA_DIGITS {
+            self.text.push('.');
+        }
+    }
+
+    /// The text of the number: the digits, and the exponent `marker`
+    /// (`e` or `p`) with `exponent` and the power of the dropped digits;
+    /// `unit` is how many exponent steps one digit makes.
+    fn finish(mut self, marker: char, exponent: i64, unit: i64) -> String {
+        if !self.text.bytes().any(|b| b.is_ascii_hexdigit()) {
+            self.text.push('0');
+        }
+        if self.sticky {
+            self.text.push('1');
+            if !self.text.contains('.') {
+                self.int_dropped -= 1;
+            }
+        }
+        let total = exponent.saturating_add(self.int_dropped.saturating_mul(unit));
+        if total != 0 {
+            self.text.push(marker);
+            self.text.push_str(&total.to_string());
+        }
+        self.text
+    }
+}
+
+/// The scan of one directive: the characters it has taken, up to the width.
+struct Scan<'a, S: Source> {
+    src: &'a mut S,
+    wide: bool,
+    /// Characters taken since `limit`.
+    count: usize,
+    /// The field width, 0 for none.
+    width: usize,
+    /// The character `get` returned last, if there is one to put back.
+    last: Option<u32>,
+}
+
+impl<S: Source> Scan<'_, S> {
+    /// Starts a count with the width `width` (0 for none).
+    fn limit(&mut self, width: usize) {
+        self.count = 0;
+        self.width = width;
+    }
+
+    fn getc(&mut self) -> Option<u32> {
+        if self.width != 0 && self.count >= self.width {
+            self.last = None;
+            return None;
+        }
+        let c = self.src.get();
+        self.last = c;
+        if c.is_some() {
+            self.count += 1;
+        }
+        c
+    }
+
+    fn ungetc(&mut self) {
+        if let Some(c) = self.last.take() {
+            self.src.unget(c);
+            self.count -= 1;
+        }
+    }
+
+    fn space(&self, c: Option<u32>) -> bool {
+        c.is_some_and(|c| is_space(c, self.wide))
+    }
+
+    /// The digits of an integer by `base` (0 for the prefix to say) as
+    /// `intscan` of musl reads them, up to the largest unsigned value.
+    fn integer(&mut self, mut base: u32) -> u64 {
+        let mut c;
+        loop {
+            c = self.getc();
+            if !self.space(c) {
+                break;
+            }
+        }
+        let mut negative = false;
+        if c == Some(u32::from(b'+')) || c == Some(u32::from(b'-')) {
+            negative = c == Some(u32::from(b'-'));
+            c = self.getc();
+        }
+        if (base == 0 || base == 16) && c == Some(u32::from(b'0')) {
+            c = self.getc();
+            if c.is_some_and(|c| c | 32 == u32::from(b'x')) {
+                c = self.getc();
+                if digit_value(c) >= 16 {
+                    self.ungetc();
+                    self.limit(0);
+                    return 0;
+                }
+                base = 16;
+            } else if base == 0 {
+                base = 8;
             }
         } else {
-            c = next_char(&mut format)?;
-
-            let mut ignore = false;
-            if c == '*' {
-                ignore = true;
-                c = next_char(&mut format)?;
+            if base == 0 {
+                base = 10;
             }
-
-            let mut width = String::new();
-            while c.is_ascii_digit() {
-                width.push(c);
-                c = next_char(&mut format)?;
-            }
-            let mut width = if width.is_empty() {
-                None
-            } else {
-                match width.parse::<usize>() {
-                    Ok(n) => Some(n),
-                    Err(_) => return Err(-1),
-                }
-            };
-
-            // When an EOF occurs, eof is set, stuff is marked matched
-            // as usual, and finally it is returned
-            let mut eof = false;
-
-            let mut kind = IntKind::Int;
-            let mut c_kind = CharKind::Ascii;
-            loop {
-                match c {
-                    'h' => {
-                        if kind == IntKind::Short || kind == IntKind::Byte {
-                            kind = IntKind::Byte;
-                        } else {
-                            kind = IntKind::Short;
-                        }
-                    }
-                    'j' => kind = IntKind::IntMax,
-                    'l' => {
-                        if kind == IntKind::Long || kind == IntKind::LongLong {
-                            kind = IntKind::LongLong;
-                        } else {
-                            kind = IntKind::Long;
-                        }
-                    }
-                    'q' | 'L' => kind = IntKind::LongLong,
-                    't' => kind = IntKind::PtrDiff,
-                    'z' => kind = IntKind::Size,
-                    // If kind is Long, means we found a 'l' before finding 'c' or 's'. In this
-                    // case the format corresponds to a wide char/string
-                    'c' | 's' if kind == IntKind::Long && !T::IS_THIN_NOT_WIDE => {
-                        c_kind = CharKind::Wide;
-                        break;
-                    }
-                    _ => break,
-                }
-
-                c = next_char(&mut format)?;
-            }
-
-            if c != 'n' {
-                maybe_read!(noreset);
-            }
-            match c {
-                '%' => {
-                    while (character).is_whitespace() {
-                        if !read!() {
-                            return Ok(matched);
-                        }
-                    }
-
-                    if character != '%' {
-                        return Err(matched);
-                    } else if !read!() {
-                        return Ok(matched);
-                    }
-                }
-
-                'd' | 'i' | 'o' | 'u' | 'x' | 'X' | 'f' | 'e' | 'g' | 'E' | 'a' | 'p' => {
-                    while character.is_whitespace() {
-                        if !read!() {
-                            return Ok(matched);
-                        }
-                    }
-
-                    let pointer = c == 'p';
-                    // Pointers aren't automatic, but we do want to parse "0x"
-                    let auto = c == 'i' || pointer;
-                    let float = c == 'f' || c == 'e' || c == 'g' || c == 'E' || c == 'a';
-
-                    let mut radix = match c {
-                        'o' => 8,
-                        'x' | 'X' | 'p' => 16,
-                        _ => 10,
-                    };
-
-                    let mut n = String::new();
-                    let mut dot = false;
-
-                    while width.map(|w| w > 0).unwrap_or(true)
-                        && (('0'..='7').contains(&character)
-                            || (radix >= 10 && ('8'..='9').contains(&character))
-                            || (float && !dot && character == '.')
-                            || (radix == 16
-                                && (('a'..='f').contains(&character)
-                                    || ('A'..='F').contains(&character))))
-                    {
-                        if auto
-                            && n.is_empty()
-                            && character == '0'
-                            && width.map(|w| w > 0).unwrap_or(true)
-                        {
-                            if !pointer {
-                                radix = 8;
-                            }
-                            width = width.map(|w| w - 1);
-                            if !read!() {
-                                if character == '0' {
-                                    // Parse last 0 as number instead of radix
-                                    break;
-                                }
-                                return Ok(matched);
-                            }
-                            if width.map(|w| w > 0).unwrap_or(true)
-                                && (character == 'x' || character == 'X')
-                            {
-                                radix = 16;
-                                width = width.map(|w| w - 1);
-                                if width.map(|w| w > 0).unwrap_or(true) && !read!() {
-                                    return Ok(matched);
-                                }
-                            }
-                            continue;
-                        }
-                        if character == '.' {
-                            // Don't allow another dot
-                            dot = true;
-                        }
-                        n.push(character);
-                        width = width.map(|w| w - 1);
-                        if width.map(|w| w > 0).unwrap_or(true) && !read!() {
-                            break;
-                        }
-                    }
-
-                    macro_rules! parse_type {
-                        (noformat $type:ident) => {{
-                            let n = if n.is_empty() {
-                                0 as $type
-                            } else {
-                                n.parse::<$type>().map_err(|_| 0)?
-                            };
-                            if !ignore {
-                                unsafe { *ap.next_arg::<*mut $type>() = n };
-                                matched += 1;
-                            }
-                        }};
-                        (c_double) => {
-                            parse_type!(noformat c_double)
-                        };
-                        (c_float) => {
-                            parse_type!(noformat c_float)
-                        };
-                        ($type:ident) => {
-                            parse_type!($type, $type)
-                        };
-                        ($type:ident, $final:ty) => {{
-                            let n = if n.is_empty() {
-                                0 as $type
-                            } else {
-                                $type::from_str_radix(&n, radix).map_err(|_| 0)?
-                            };
-                            if !ignore {
-                                unsafe { *ap.next_arg::<*mut $final>() = n as $final };
-                                matched += 1;
-                            }
-                        }};
-                    }
-
-                    if float {
-                        if kind == IntKind::Long || kind == IntKind::LongLong {
-                            parse_type!(c_double);
-                        } else {
-                            parse_type!(c_float);
-                        }
-                    } else if c == 'p' {
-                        parse_type!(size_t, *mut c_void);
-                    } else {
-                        let unsigned = c == 'o' || c == 'u' || c == 'x' || c == 'X';
-
-                        match kind {
-                            IntKind::Byte => {
-                                if unsigned {
-                                    parse_type!(c_uchar);
-                                } else {
-                                    parse_type!(c_char);
-                                }
-                            }
-                            IntKind::Short => {
-                                if unsigned {
-                                    parse_type!(c_ushort)
-                                } else {
-                                    parse_type!(c_short)
-                                }
-                            }
-                            IntKind::Int => {
-                                if unsigned {
-                                    parse_type!(c_uint)
-                                } else {
-                                    parse_type!(c_int)
-                                }
-                            }
-                            IntKind::Long => {
-                                if unsigned {
-                                    parse_type!(c_ulong)
-                                } else {
-                                    parse_type!(c_long)
-                                }
-                            }
-                            IntKind::LongLong => {
-                                if unsigned {
-                                    parse_type!(c_ulonglong)
-                                } else {
-                                    parse_type!(c_longlong)
-                                }
-                            }
-                            IntKind::IntMax => {
-                                if unsigned {
-                                    parse_type!(uintmax_t)
-                                } else {
-                                    parse_type!(intmax_t)
-                                }
-                            }
-                            IntKind::PtrDiff => parse_type!(ptrdiff_t),
-                            IntKind::Size => {
-                                if unsigned {
-                                    parse_type!(size_t)
-                                } else {
-                                    parse_type!(ssize_t)
-                                }
-                            }
-                        }
-                    }
-                }
-
-                's' => {
-                    macro_rules! parse_string_type {
-                        ($type:ident) => {
-                            while character.is_whitespace() {
-                                if !read!() {
-                                    return Ok(matched);
-                                }
-                            }
-
-                            let mut ptr: Option<*mut $type> =
-                                if ignore { None } else { Some(ap.next_arg()) };
-
-                            while width.map(|w| w > 0).unwrap_or(true) && !character.is_whitespace()
-                            {
-                                if let Some(ref mut ptr) = ptr {
-                                    **ptr = character as $type;
-                                    *ptr = ptr.offset(1);
-                                }
-                                width = width.map(|w| w - 1);
-                                if width.map(|w| w > 0).unwrap_or(true) && !read!() {
-                                    eof = true;
-                                    break;
-                                }
-                            }
-
-                            // If we read the width, we end up in the last character of was
-                            // intended to be read, so we advance one
-                            if let Some(0) = width {
-                                read!();
-                            }
-
-                            if let Some(ptr) = ptr {
-                                *ptr = 0;
-                                matched += 1;
-                            }
-                        };
-                    }
-
-                    if c_kind == CharKind::Ascii {
-                        unsafe {
-                            parse_string_type!(c_char);
-                        }
-                    } else {
-                        unsafe {
-                            parse_string_type!(wchar_t);
-                        }
-                    }
-                }
-
-                'c' => {
-                    macro_rules! parse_char_type {
-                        ($type:ident) => {
-                            let ptr: Option<*mut $type> = if ignore {
-                                None
-                            } else {
-                                Some(unsafe { ap.next_arg() })
-                            };
-
-                            for i in 0..width.unwrap_or(1) {
-                                if let Some(ptr) = ptr {
-                                    unsafe { *ptr.add(i) = character as $type };
-                                }
-                                width = width.map(|w| w - 1);
-                                if width.map(|w| w > 0).unwrap_or(true) && !read!() {
-                                    eof = true;
-                                    break;
-                                }
-                            }
-
-                            if ptr.is_some() {
-                                matched += 1;
-                            }
-                        };
-                    }
-
-                    if c_kind == CharKind::Ascii {
-                        parse_char_type!(c_char);
-                    } else {
-                        parse_char_type!(wchar_t);
-                    }
-                }
-
-                '[' => {
-                    c = next_char(&mut format)?;
-
-                    let mut matches = Vec::new();
-                    let invert = if c == '^' {
-                        c = next_char(&mut format)?;
-                        true
-                    } else {
-                        false
-                    };
-
-                    let mut prev: u32;
-                    loop {
-                        matches.push(c);
-                        prev = c.into();
-                        c = next_char(&mut format)?;
-                        if c == '-' {
-                            if let Ok(b']') = u8::try_from(prev) {
-                                continue;
-                            }
-                            c = next_char(&mut format)?;
-                            if c == ']' {
-                                matches.push('-');
-                                break;
-                            }
-                            prev += 1;
-                            while prev < c.into() {
-                                matches.push(char::try_from(prev).map_err(|_| -1)?);
-                                prev += 1;
-                            }
-                        } else if c == ']' {
-                            break;
-                        }
-                    }
-
-                    let mut ptr: Option<*mut c_char> = if ignore {
-                        None
-                    } else {
-                        Some(unsafe { ap.next_arg() })
-                    };
-
-                    // While we haven't used up all the width, and it matches
-                    let mut data_stored = false;
-                    while width.map(|w| w > 0).unwrap_or(true)
-                        && invert != matches.contains(&character)
-                    {
-                        if let Some(ref mut ptr) = ptr {
-                            unsafe { **ptr = character as c_char };
-                            *ptr = unsafe { ptr.add(1) };
-                            data_stored = true;
-                        }
-                        // Decrease the width, and read a new character unless the width is 0
-                        width = width.map(|w| w - 1);
-                        if width.map(|w| w > 0).unwrap_or(true) && !read!() {
-                            // Reading a new character has failed, return after
-                            // actually marking this as matched
-                            eof = true;
-                            break;
-                        }
-                    }
-
-                    if data_stored {
-                        unsafe { *ptr.unwrap() = 0 };
-                        matched += 1;
-                    }
-                }
-                'n' => {
-                    if !ignore {
-                        unsafe { *ap.next_arg::<*mut c_int>() = count as c_int };
-                    }
-                }
-                _ => return Err(-1),
-            }
-
-            if eof {
-                return Ok(matched);
-            }
-
-            if width != Some(0) && c != 'n' {
-                // It didn't hit the width, so an extra character was read and matched.
-                // But this character did not match so let's reuse it.
-                skip_read = true;
+            if digit_value(c) >= base {
+                self.ungetc();
+                self.limit(0);
+                return 0;
             }
         }
+        let mut value: u64 = 0;
+        let mut overflow = false;
+        while digit_value(c) < base {
+            let digit = u64::from(digit_value(c));
+            match value
+                .checked_mul(u64::from(base))
+                .and_then(|v| v.checked_add(digit))
+            {
+                Some(v) if !overflow => value = v,
+                _ => overflow = true,
+            }
+            c = self.getc();
+        }
+        self.ungetc();
+        if overflow {
+            platform::ERRNO.set(ERANGE);
+            return u64::MAX;
+        }
+        if negative { value.wrapping_neg() } else { value }
     }
-    Ok(matched)
+
+    /// The exponent of a floating-point number after its `e` or `p`, with
+    /// its sign; `None` when there are no digits. A value too large for
+    /// `i64` stays at the largest one.
+    fn exponent(&mut self) -> Option<i64> {
+        let mut c = self.getc();
+        let mut negative = false;
+        if c == Some(u32::from(b'+')) || c == Some(u32::from(b'-')) {
+            negative = c == Some(u32::from(b'-'));
+            c = self.getc();
+        }
+        if !c.is_some_and(|c| (0x30..=0x39).contains(&c)) {
+            self.ungetc();
+            return None;
+        }
+        let mut value: i64 = 0;
+        while let Some(d @ 0x30..=0x39) = c {
+            value = value.saturating_mul(10).saturating_add(i64::from(d - 0x30));
+            c = self.getc();
+        }
+        self.ungetc();
+        Some(if negative { -value } else { value })
+    }
+
+    /// The text of a floating-point number as `floatscan` of musl takes it
+    /// (infinity, NaN, hexadecimal and decimal forms); `None` when none
+    /// matches. The text converts by `strtod` and its kin.
+    fn float(&mut self) -> Option<String> {
+        let mut c;
+        loop {
+            c = self.getc();
+            if !self.space(c) {
+                break;
+            }
+        }
+        let mut text = String::new();
+        if c == Some(u32::from(b'+')) || c == Some(u32::from(b'-')) {
+            text.push(char::from(c.unwrap() as u8));
+            c = self.getc();
+        }
+        let lower = |c: Option<u32>| c.map(|c| c | 32);
+        let mut i = 0;
+        while i < 8 && lower(c) == Some(u32::from(b"infinity"[i])) {
+            if i < 7 {
+                c = self.getc();
+            }
+            i += 1;
+        }
+        if i == 3 || i == 8 {
+            if i != 8 {
+                self.ungetc();
+            }
+            text.push_str("inf");
+            return Some(text);
+        }
+        if i == 0 {
+            while i < 3 && lower(c) == Some(u32::from(b"nan"[i])) {
+                if i < 2 {
+                    c = self.getc();
+                }
+                i += 1;
+            }
+        }
+        if i == 3 {
+            if self.getc() != Some(u32::from(b'(')) {
+                self.ungetc();
+                text.push_str("nan");
+                return Some(text);
+            }
+            loop {
+                let d = self.getc();
+                if d.is_some_and(|d| {
+                    char::from_u32(d).is_some_and(|d| d.is_ascii_alphanumeric() || d == '_')
+                }) {
+                    continue;
+                }
+                if d == Some(u32::from(b')')) {
+                    text.push_str("nan");
+                    return Some(text);
+                }
+                self.ungetc();
+                self.limit(0);
+                return None;
+            }
+        }
+        if i != 0 {
+            self.ungetc();
+            self.limit(0);
+            return None;
+        }
+
+        let digit = |c: Option<u32>| c.is_some_and(|c| (0x30..=0x39).contains(&c));
+        let mut mantissa = Mantissa::new();
+        let mut got_digit = false;
+        let mut got_radix = false;
+        let hex = if c == Some(u32::from(b'0')) {
+            c = self.getc();
+            if lower(c) == Some(u32::from(b'x')) {
+                c = self.getc();
+                true
+            } else {
+                self.ungetc();
+                c = Some(u32::from(b'0'));
+                false
+            }
+        } else {
+            false
+        };
+
+        // The digits and the point; the hexadecimal digits include a to f.
+        loop {
+            if c == Some(u32::from(b'.')) {
+                if got_radix {
+                    break;
+                }
+                got_radix = true;
+                mantissa.radix();
+            } else if digit(c) || (hex && digit_value(c) < 16) {
+                got_digit = true;
+                mantissa.digit(c.unwrap() as u8, got_radix);
+            } else {
+                break;
+            }
+            c = self.getc();
+        }
+
+        let marker = if hex { b'p' } else { b'e' };
+        let mut exponent = 0;
+        if !got_digit {
+            self.ungetc();
+            self.limit(0);
+            return None;
+        }
+        if lower(c) == Some(u32::from(marker)) {
+            match self.exponent() {
+                Some(e) => exponent = e,
+                None => {
+                    self.limit(0);
+                    return None;
+                }
+            }
+        } else if c.is_some() {
+            self.ungetc();
+        }
+        let body = mantissa.finish(char::from(marker), exponent, if hex { 4 } else { 1 });
+        text.push_str(if hex { "0x" } else { "" });
+        text.push_str(&body);
+        Some(text)
+    }
 }
 
-pub unsafe fn scanf<T: Kind>(r: Reader<T>, format: Reader<T>, ap: va_list) -> c_int {
-    match unsafe { inner_scanf(r, format, ap) } {
-        Ok(n) => n,
-        Err(n) => n,
+unsafe extern "C" {
+    fn relibc_strtod(s: *const c_char, endptr: *mut *mut c_char) -> f64;
+    fn relibc_strtof(s: *const c_char, endptr: *mut *mut c_char) -> f32;
+    /// Stores the long double read from `s` in the 16 bytes at `out`.
+    fn relibc_strtold_out(s: *const c_char, out: *mut c_void);
+}
+
+/// A set of characters for `%[`: ranges, and whether the set is inverted.
+struct ScanSet {
+    ranges: Vec<(u32, u32)>,
+    invert: bool,
+}
+
+impl ScanSet {
+    fn contains(&self, c: u32) -> bool {
+        self.ranges.iter().any(|&(lo, hi)| (lo..=hi).contains(&c)) != self.invert
+    }
+}
+
+/// Reads the set of `%[` that starts after the bracket at `fmt[*p]`; `*p`
+/// ends on the closing bracket.
+fn scan_set(fmt: &[u32], p: &mut usize) -> Option<ScanSet> {
+    let at = |i: usize| fmt.get(i).copied().unwrap_or(0);
+    *p += 1;
+    let invert = at(*p) == u32::from(b'^');
+    if invert {
+        *p += 1;
+    }
+    let mut ranges = Vec::new();
+    if at(*p) == u32::from(b'-') || at(*p) == u32::from(b']') {
+        ranges.push((at(*p), at(*p)));
+        *p += 1;
+    }
+    while at(*p) != u32::from(b']') {
+        if at(*p) == 0 {
+            return None;
+        }
+        if at(*p) == u32::from(b'-') && at(*p + 1) != 0 && at(*p + 1) != u32::from(b']') {
+            let lo = at(*p - 1);
+            *p += 1;
+            ranges.push((lo, at(*p)));
+        }
+        ranges.push((at(*p), at(*p)));
+        *p += 1;
+    }
+    Some(ScanSet { ranges, invert })
+}
+
+fn store_int(dest: *mut c_void, size: Size, value: u64) {
+    if dest.is_null() {
+        return;
+    }
+    unsafe {
+        match size {
+            Size::Char => *dest.cast::<u8>() = value as u8,
+            Size::Short => *dest.cast::<u16>() = value as u16,
+            Size::Default => *dest.cast::<u32>() = value as u32,
+            Size::Long | Size::LongDouble | Size::LongLong => *dest.cast::<u64>() = value,
+        }
+    }
+}
+
+/// A growing buffer for the `m` modifier, or a fixed place.
+struct Out {
+    base: *mut u8,
+    at: usize,
+    cap: usize,
+    alloc: bool,
+    unit: usize,
+}
+
+impl Out {
+    fn put(&mut self, bytes: &[u8]) -> bool {
+        if self.alloc && self.at + bytes.len() > self.cap {
+            let cap = (self.cap * 2 + 1).max(self.at + bytes.len());
+            let new = unsafe { stdlib::realloc(self.base.cast(), cap * self.unit) }.cast::<u8>();
+            if new.is_null() {
+                return false;
+            }
+            self.base = new;
+            self.cap = cap;
+        }
+        if !self.base.is_null() {
+            unsafe {
+                self.base
+                    .add(self.at * self.unit)
+                    .copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
+            }
+        }
+        self.at += bytes.len() / self.unit;
+        true
+    }
+}
+
+/// Decodes UTF-8 bytes one at a time.
+#[derive(Default)]
+struct Utf8 {
+    bytes: [u8; 4],
+    len: usize,
+}
+
+impl Utf8 {
+    /// `Ok(Some(c))` with a character done, `Ok(None)` with more bytes
+    /// wanted, `Err` for text that is not UTF-8.
+    fn push(&mut self, byte: u8) -> Result<Option<u32>, ()> {
+        self.bytes[self.len] = byte;
+        self.len += 1;
+        match core::str::from_utf8(&self.bytes[..self.len]) {
+            Ok(text) => {
+                self.len = 0;
+                Ok(text.chars().next().map(|c| c as u32))
+            }
+            Err(e) if e.error_len().is_none() && self.len < 4 => Ok(None),
+            Err(_) => Err(()),
+        }
+    }
+}
+
+pub unsafe fn scan<S: Source>(src: &mut S, fmt: &[u32], wide: bool, mut ap: va_list) -> c_int {
+    let mut s = Scan {
+        src,
+        wide,
+        count: 0,
+        width: 0,
+        last: None,
+    };
+    let at = |i: usize| fmt.get(i).copied().unwrap_or(0);
+    let mut matches: c_int = 0;
+    let mut pos: usize = 0;
+    let mut p = 0;
+    let result = (|| -> Result<(), Fail> {
+        while at(p) != 0 {
+            let f = at(p);
+            if is_space(f, wide) {
+                while is_space(at(p + 1), wide) {
+                    p += 1;
+                }
+                s.limit(0);
+                loop {
+                    let c = s.getc();
+                    if !s.space(c) {
+                        break;
+                    }
+                }
+                s.ungetc();
+                pos += s.count;
+                p += 1;
+                continue;
+            }
+            if f != u32::from(b'%') || at(p + 1) == u32::from(b'%') {
+                s.limit(0);
+                let c = if f == u32::from(b'%') {
+                    p += 1;
+                    loop {
+                        let c = s.getc();
+                        if !s.space(c) {
+                            break c;
+                        }
+                    }
+                } else {
+                    s.getc()
+                };
+                if c != Some(at(p)) {
+                    s.ungetc();
+                    return Err(if c.is_none() { Fail::Input } else { Fail::Match });
+                }
+                pos += s.count;
+                p += 1;
+                continue;
+            }
+
+            p += 1;
+            let dest: *mut c_void = if at(p) == u32::from(b'*') {
+                p += 1;
+                core::ptr::null_mut()
+            } else {
+                unsafe { ap.next_arg::<*mut c_void>() }
+            };
+
+            let mut width = 0usize;
+            while (0x30..=0x39).contains(&at(p)) {
+                width = width.saturating_mul(10).saturating_add((at(p) - 0x30) as usize);
+                p += 1;
+            }
+
+            let alloc = at(p) == u32::from(b'm');
+            if alloc {
+                p += 1;
+            }
+            let alloc = alloc && !dest.is_null();
+
+            let mut size = Size::Default;
+            match char::from_u32(at(p)).unwrap_or('\0') {
+                'h' => {
+                    p += 1;
+                    if at(p) == u32::from(b'h') {
+                        p += 1;
+                        size = Size::Char;
+                    } else {
+                        size = Size::Short;
+                    }
+                }
+                'l' => {
+                    p += 1;
+                    if at(p) == u32::from(b'l') {
+                        p += 1;
+                        size = Size::LongLong;
+                    } else {
+                        size = Size::Long;
+                    }
+                }
+                'j' => {
+                    p += 1;
+                    size = Size::LongLong;
+                }
+                'z' | 't' => {
+                    p += 1;
+                    size = Size::Long;
+                }
+                'L' => {
+                    p += 1;
+                    size = Size::LongDouble;
+                }
+                _ => {}
+            }
+
+            let mut t = char::from_u32(at(p)).unwrap_or('\0');
+            if t == 'C' || t == 'S' {
+                t = t.to_ascii_lowercase();
+                size = Size::Long;
+            }
+            if !matches!(
+                t,
+                'd' | 'i' | 'o' | 'u' | 'x' | 'X' | 'a' | 'e' | 'f' | 'g' | 'A' | 'E' | 'F' | 'G'
+                    | 's' | 'c' | '[' | 'p' | 'n'
+            ) {
+                return Err(Fail::Format);
+            }
+
+            match t {
+                'c' => width = width.max(1),
+                '[' => {}
+                'n' => {
+                    store_int(dest, size, pos as u64);
+                    p += 1;
+                    continue;
+                }
+                _ => {
+                    s.limit(0);
+                    loop {
+                        let c = s.getc();
+                        if !s.space(c) {
+                            break;
+                        }
+                    }
+                    s.ungetc();
+                    pos += s.count;
+                }
+            }
+
+            s.limit(width);
+            if s.getc().is_none() {
+                return Err(Fail::Input);
+            }
+            s.ungetc();
+
+            match t {
+                's' | 'c' | '[' => {
+                    let set = if t == '[' {
+                        match scan_set(fmt, &mut p) {
+                            Some(set) => set,
+                            None => return Err(Fail::Format),
+                        }
+                    } else {
+                        ScanSet {
+                            ranges: if t == 's' {
+                                // The inverse of the white space.
+                                Vec::from([(0x09, 0x0d), (0x20, 0x20)])
+                            } else {
+                                Vec::new()
+                            },
+                            invert: true,
+                        }
+                    };
+                    // The unit is a wide character for `l`, a byte otherwise.
+                    let wide_out = size == Size::Long;
+                    let unit = if wide_out { core::mem::size_of::<wchar_t>() } else { 1 };
+                    let mut out = Out {
+                        base: if alloc { core::ptr::null_mut() } else { dest.cast() },
+                        at: 0,
+                        cap: 0,
+                        alloc,
+                        unit,
+                    };
+                    let mut decoder = Utf8::default();
+                    loop {
+                        let c = s.getc();
+                        let Some(c) = c else { break };
+                        // `%s` stops at white space of the stream's kind; the
+                        // set for it is the ASCII white space plus the wide ones.
+                        let inside = if t == 's' {
+                            !is_space(c, wide)
+                        } else {
+                            set.contains(c)
+                        };
+                        if !inside {
+                            break;
+                        }
+                        let stored = if wide {
+                            if wide_out {
+                                out.put(&(c as wchar_t).to_ne_bytes())
+                            } else {
+                                match char::from_u32(c) {
+                                    Some(ch) => {
+                                        let mut buf = [0u8; 4];
+                                        out.put(ch.encode_utf8(&mut buf).as_bytes())
+                                    }
+                                    None => return Err(Fail::Input),
+                                }
+                            }
+                        } else if wide_out {
+                            match decoder.push(c as u8) {
+                                Ok(Some(wc)) => out.put(&(wc as wchar_t).to_ne_bytes()),
+                                Ok(None) => true,
+                                Err(()) => return Err(Fail::Input),
+                            }
+                        } else {
+                            out.put(&[c as u8])
+                        };
+                        if !stored {
+                            return Err(Fail::Format);
+                        }
+                    }
+                    s.ungetc();
+                    if wide_out && !wide && decoder.len != 0 {
+                        return Err(Fail::Input);
+                    }
+                    if s.count == 0 {
+                        return Err(Fail::Match);
+                    }
+                    if t == 'c' && s.count != width {
+                        return Err(Fail::Match);
+                    }
+                    if t != 'c' {
+                        let zero = [0u8; 4];
+                        out.put(&zero[..unit]);
+                        // The terminator is not a character of the result.
+                        out.at -= 1;
+                    }
+                    if alloc {
+                        unsafe { *dest.cast::<*mut c_void>() = out.base.cast() };
+                    }
+                }
+                'p' | 'X' | 'x' | 'o' | 'd' | 'u' | 'i' => {
+                    let base = match t {
+                        'p' | 'X' | 'x' => 16,
+                        'o' => 8,
+                        'd' | 'u' => 10,
+                        _ => 0,
+                    };
+                    let value = s.integer(base);
+                    if s.count == 0 {
+                        return Err(Fail::Match);
+                    }
+                    if t == 'p' && !dest.is_null() {
+                        unsafe { *dest.cast::<usize>() = value as usize };
+                    } else {
+                        store_int(dest, size, value);
+                    }
+                }
+                _ => {
+                    let text = s.float();
+                    if s.count == 0 {
+                        return Err(Fail::Match);
+                    }
+                    if !dest.is_null() {
+                        let mut bytes = text.unwrap_or_default().into_bytes();
+                        bytes.push(0);
+                        let cs = bytes.as_ptr().cast::<c_char>();
+                        unsafe {
+                            match size {
+                                Size::Long | Size::LongLong => {
+                                    *dest.cast::<f64>() = relibc_strtod(cs, core::ptr::null_mut());
+                                }
+                                Size::LongDouble => relibc_strtold_out(cs, dest),
+                                _ => *dest.cast::<f32>() = relibc_strtof(cs, core::ptr::null_mut()),
+                            }
+                        }
+                    }
+                }
+            }
+
+            pos += s.count;
+            if !dest.is_null() {
+                matches += 1;
+            }
+            p += 1;
+        }
+        Ok(())
+    })();
+    match result {
+        Ok(()) | Err(Fail::Match) => matches,
+        Err(Fail::Input | Fail::Format) => {
+            if matches == 0 {
+                -1
+            } else {
+                matches
+            }
+        }
     }
 }

@@ -576,3 +576,9 @@ long double strtold_l(const char *nptr, char **endptr, void *loc) {
     (void)loc;
     return strtold(nptr, endptr);
 }
+
+/* The long double of the text s, stored at out (16 bytes), for scanf. */
+void relibc_strtold_out(const char *s, void *out)
+{
+    *(long double *)out = strtold(s, 0);
+}

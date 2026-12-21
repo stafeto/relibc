@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 use core::{char, ffi::VaList as va_list, mem, ptr, slice};
 
 use crate::{
-    c_str::{WStr, Wide},
+    c_str::WStr,
     header::{
         bits_locale_t::locale_t,
         errno::{EILSEQ, EINVAL, ENOMEM, EOVERFLOW, ERANGE},
@@ -14,7 +14,6 @@ use crate::{
         stdlib::{MB_CUR_MAX, MB_LEN_MAX, malloc},
         string,
         time::tm,
-        wchar::reader::Reader,
         wctype::{WEOF, towlower},
     },
     iter::{NulTerminated, NulTerminatedInclusive},
@@ -29,7 +28,6 @@ use crate::{
 
 mod utf8;
 mod wprintf;
-mod wscanf;
 
 pub use utf8::get_char_encoded_length;
 
@@ -374,10 +372,19 @@ pub unsafe extern "C" fn vswscanf(
     format: *const wchar_t,
     __valist: va_list,
 ) -> c_int {
+    let mut len = 0;
+    while unsafe { *s.add(len) } != 0 {
+        len += 1;
+    }
+    let input = unsafe { slice::from_raw_parts(s, len) };
+    let format = wide_format(format);
     unsafe {
-        let format = WStr::from_ptr(format);
-        let s = WStr::from_ptr(s);
-        wscanf::scanf(s.into(), format, __valist)
+        crate::header::stdio::scanf::scan(
+            &mut crate::header::stdio::scanf::WideChars::new(input),
+            &format,
+            true,
+            __valist,
+        )
     }
 }
 
@@ -1301,6 +1308,17 @@ pub unsafe extern "C" fn wmemset(ws: *mut wchar_t, wc: wchar_t, n: size_t) -> *m
     ws
 }
 
+/// The characters of a wide format.
+fn wide_format(format: *const wchar_t) -> Vec<u32> {
+    let mut chars = Vec::new();
+    let mut at = 0;
+    while unsafe { *format.add(at) } != 0 {
+        chars.push(unsafe { *format.add(at) } as u32);
+        at += 1;
+    }
+    chars
+}
+
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/vfwscanf.html>.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vfwscanf(
@@ -1314,12 +1332,8 @@ pub unsafe extern "C" fn vfwscanf(
     }
 
     let f: &mut FILE = &mut file;
-    let reader: Reader<Wide> = f.into();
-
-    unsafe {
-        let format = WStr::from_ptr(format);
-        wscanf::scanf(reader, format, __valist)
-    }
+    let format = wide_format(format);
+    unsafe { crate::header::stdio::scanf::scan(&mut crate::header::stdio::scanf::WideStream(f), &format, true, __valist) }
 }
 
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/vwscanf.html>.
