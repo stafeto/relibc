@@ -34,11 +34,12 @@ impl Default for RlctAttr {
             guardsize: <crate::platform::Sys as crate::platform::Pal>::getpagesize(),
             // TODO
             stack: 0,
-            // stafeto commits a stack's pages when it maps them, from the
-            // process's quota: a default thread takes 64 KiB, the layer's
-            // default before relibc.
+            // stafeto's stack is a lazy object: its pages take their frames,
+            // and the process's quota pays for them, when a thread touches
+            // them, but for the top 64 KiB, which the layer takes at once
+            // (kernel decision lazy). The default is 128 KiB, as in musl.
             #[cfg(stafeto)]
-            stacksize: 64 * 1024,
+            stacksize: 128 * 1024,
             // TODO
             #[cfg(not(stafeto))]
             stacksize: 1024 * 1024,
