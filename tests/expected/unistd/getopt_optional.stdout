@@ -1,0 +1,12 @@
+e x
+i (null)
+optind 4
+i foo
+e (null)
+optind 3
+n (null)
+i bar
+optind 2
+i (null)
+e v
+optind 4

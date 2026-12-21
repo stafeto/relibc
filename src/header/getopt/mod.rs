@@ -47,6 +47,17 @@ pub unsafe extern "C" fn getopt_long(
         optarg = ptr::null_mut();
     }
 
+    // A leading '+' or '-' picks the mode of the scan; this scan stops at the
+    // first operand in both, so the mode character is skipped.
+    let optstring = unsafe {
+        if *optstring == ByteLiteral::cast_cchar(b'+') || *optstring == ByteLiteral::cast_cchar(b'-')
+        {
+            optstring.add(1)
+        } else {
+            optstring
+        }
+    };
+
     // handle reinitialization request
     unsafe {
         if optind == 0 {
@@ -179,6 +190,17 @@ unsafe fn parse_arg(
 
             unsafe { c_int::from(*current_arg) }
         }
+        Some(GetoptOption::OptionalArg) => unsafe {
+            // The argument of "x::" is the rest of this word; a separate word
+            // is an operand.
+            CURRENT_OPT = c"".as_ptr().cast_mut();
+            if *current_arg.add(1) != 0 {
+                optarg = current_arg.add(1);
+            }
+            optind += 1;
+
+            c_int::from(*current_arg)
+        },
         Some(GetoptOption::OptArg) => unsafe {
             CURRENT_OPT = c"".as_ptr().cast_mut();
             if *current_arg.add(1) == 0 {
@@ -228,15 +250,25 @@ unsafe fn parse_arg(
 enum GetoptOption {
     Flag,
     OptArg,
+    OptionalArg,
 }
 
 unsafe fn find_option(ch: c_char, optstring: *const c_char) -> Option<GetoptOption> {
     let mut i = 0;
 
+    if ch == ByteLiteral::cast_cchar(b':') {
+        return None;
+    }
+
     while unsafe { *optstring.offset(i) != 0 } {
         if unsafe { *optstring.offset(i) == ch } {
-            let result = if unsafe { *optstring.offset(i + 1) == ByteLiteral::cast_cchar(b':') } {
-                GetoptOption::OptArg
+            let colon = ByteLiteral::cast_cchar(b':');
+            let result = if unsafe { *optstring.offset(i + 1) == colon } {
+                if unsafe { *optstring.offset(i + 2) == colon } {
+                    GetoptOption::OptionalArg
+                } else {
+                    GetoptOption::OptArg
+                }
             } else {
                 GetoptOption::Flag
             };
