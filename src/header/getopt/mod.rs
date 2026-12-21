@@ -31,11 +31,89 @@ pub struct option {
     val: c_int,
 }
 
+/// The operands that wait before the option words of a scan that permutes:
+/// `PENDING_SKIP..PENDING_RESUME` while a cluster of options is half read.
+/// cbindgen:ignore
+static mut PENDING_SKIP: c_int = 0;
+/// cbindgen:ignore
+static mut PENDING_RESUME: c_int = 0;
+
 /// Non-POSIX, see <https://www.man7.org/linux/man-pages/man3/getopt.3.html>.
 ///
-/// Functions the same as `getopt` but also accepts long options.
+/// Functions the same as `getopt` but also accepts long options. Unless the
+/// option string starts with '+', it finds options after operands and moves
+/// the operands behind them, as the other C libraries do.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn getopt_long(
+    argc: c_int,
+    argv: *const *mut c_char,
+    optstring: *const c_char,
+    longopts: *const option,
+    longindex: *mut c_int,
+) -> c_int {
+    unsafe {
+        if optind == 0 {
+            optind = 1;
+            CURRENT_OPT = ptr::null_mut();
+            PENDING_SKIP = 0;
+            PENDING_RESUME = 0;
+        }
+        if optind >= argc || (*argv.offset(optind as isize)).is_null() {
+            return getopt_scan(argc, argv, optstring, longopts, longindex);
+        }
+
+        let half_read = !CURRENT_OPT.is_null() && *CURRENT_OPT != 0;
+        let (skipped, resumed) = if PENDING_RESUME > PENDING_SKIP && half_read {
+            (PENDING_SKIP, PENDING_RESUME)
+        } else if half_read || *optstring == ByteLiteral::cast_cchar(b'+') {
+            (optind, optind)
+        } else {
+            let skipped = optind;
+            let mut i = optind;
+            loop {
+                let word = if i >= argc { ptr::null_mut() } else { *argv.offset(i as isize) };
+                if word.is_null() {
+                    optarg = ptr::null_mut();
+                    return -1;
+                }
+                if *word == ByteLiteral::cast_cchar(b'-') && *word.add(1) != 0 {
+                    break;
+                }
+                i += 1;
+            }
+            optind = i;
+            (skipped, i)
+        };
+
+        let ret = getopt_scan(argc, argv, optstring, longopts, longindex);
+
+        if resumed > skipped {
+            if !CURRENT_OPT.is_null() && *CURRENT_OPT != 0 {
+                PENDING_SKIP = skipped;
+                PENDING_RESUME = resumed;
+            } else {
+                // Move the words that were read before the operands.
+                let words = argv.cast_mut();
+                let count = optind - resumed;
+                for k in 0..count {
+                    let mut at = resumed + k;
+                    while at > skipped + k {
+                        ptr::swap(words.offset(at as isize - 1), words.offset(at as isize));
+                        at -= 1;
+                    }
+                }
+                optind = skipped + count;
+                PENDING_SKIP = 0;
+                PENDING_RESUME = 0;
+            }
+        }
+        ret
+    }
+}
+
+/// The scan of one option, at the position `optind` and in the word that
+/// `CURRENT_OPT` points into.
+pub(crate) unsafe fn getopt_scan(
     argc: c_int,
     argv: *const *mut c_char,
     optstring: *const c_char,

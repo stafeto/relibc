@@ -193,6 +193,7 @@ EXPECT_NAMES=\
 	unistd/getopt \
 	unistd/getopt_long \
 	unistd/getopt_optional \
+	unistd/getopt_permute \
 	unistd/nice \
 	unistd/pipe \
 	unistd/readlinkat \
