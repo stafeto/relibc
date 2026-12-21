@@ -127,6 +127,7 @@ EXPECT_NAMES=\
 	stdlib/rand48 \
 	stdlib/random \
 	stdlib/strtod \
+	stdlib/strtod_hex \
 	stdlib/strtol \
 	stdlib/strtoul \
 	stdlib/system \

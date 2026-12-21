@@ -9,7 +9,6 @@ use crate::{
     c_str::{WStr, Wide},
     header::{
         bits_locale_t::locale_t,
-        ctype::isspace,
         errno::{EILSEQ, EINVAL, ENOMEM, EOVERFLOW, ERANGE},
         stdio::{memstream, *},
         stdlib::{MB_CUR_MAX, MB_LEN_MAX, malloc},
@@ -888,44 +887,14 @@ pub unsafe extern "C" fn wcsstr(ws1: *const wchar_t, ws2: *const wchar_t) -> *mu
 
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/wcstod.html>.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn wcstod(mut ptr: *const wchar_t, end: *mut *mut wchar_t) -> c_double {
-    const RADIX: u32 = 10;
+pub unsafe extern "C" fn wcstod(ptr: *const wchar_t, end: *mut *mut wchar_t) -> c_double {
+    unsafe { relibc_wcstod(ptr, end) }
+}
 
-    skipws!(ptr);
-    let negative = unsafe { *ptr } == '-' as wchar_t;
-    if negative {
-        ptr = unsafe { ptr.add(1) };
-    }
-
-    let mut result: c_double = 0.0;
-    while let Some(digit) = char::from_u32(unsafe { *ptr } as _).and_then(|c| c.to_digit(RADIX)) {
-        result *= 10.0;
-        if negative {
-            result -= c_double::from(digit);
-        } else {
-            result += c_double::from(digit);
-        }
-        ptr = unsafe { ptr.add(1) };
-    }
-    if unsafe { *ptr } == '.' as wchar_t {
-        ptr = unsafe { ptr.add(1) };
-
-        let mut scale = 1.0;
-        while let Some(digit) = char::from_u32(unsafe { *ptr } as _).and_then(|c| c.to_digit(RADIX))
-        {
-            scale /= 10.0;
-            if negative {
-                result -= c_double::from(digit) * scale;
-            } else {
-                result += c_double::from(digit) * scale;
-            }
-            ptr = unsafe { ptr.add(1) };
-        }
-    }
-    if !end.is_null() {
-        unsafe { *end = ptr.cast_mut() };
-    }
-    result
+unsafe extern "C" {
+    // The scanner of floating-point text, src/c/floatscan.c.
+    fn relibc_wcstod(ptr: *const wchar_t, end: *mut *mut wchar_t) -> c_double;
+    fn relibc_wcstof(ptr: *const wchar_t, end: *mut *mut wchar_t) -> f32;
 }
 
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/wcstok.html>.
@@ -1168,7 +1137,7 @@ pub unsafe extern "C" fn wcslcat(dst: *mut wchar_t, src: *const wchar_t, size: s
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/wcstof.html>.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn wcstof(ptr: *const wchar_t, end: *mut *mut wchar_t) -> f32 {
-    unsafe { wcstod(ptr, end) as f32 }
+    unsafe { relibc_wcstof(ptr, end) }
 }
 
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/wctob.html>.
