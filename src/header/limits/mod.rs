@@ -191,7 +191,9 @@ pub const LINK_MAX: c_long = 384;
 /// pipe. The stafeto pipe service takes such a write in one message, at
 /// the minimum of POSIX ({_POSIX_PIPE_BUF}, `proto_pipe::ATOMIC`);
 /// limits.h defines the same value (cbindgen.toml).
-pub const PIPE_BUF: c_long = 4096;
+/// 512 as before: the pipe service writes that much whole (musl says 4096; the
+/// pipe grows to it in stafeto#1112).
+pub const PIPE_BUF: c_long = 512;
 /// stafeto: the bytes the pipe service writes whole (`proto_pipe::ATOMIC`),
 /// which `pathconf(_PC_PIPE_BUF)` says; the layer joins the parts of a
 /// `writev` that fit it into one write.
