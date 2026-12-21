@@ -82,6 +82,12 @@ pub struct sigaction {
     /// Pointer to a signal-catching function or one of the `SIG_IGN` or
     /// `SIG_DFL`.
     pub sa_handler: Option<extern "C" fn(c_int)>,
+    /// Set of signals to be blocked during execution of the signal handling
+    /// function.
+    pub sa_mask: sigset_t,
+    /// The rest of the 128 bytes of musl's mask, which the layer never reads.
+    #[doc(hidden)]
+    pub __sa_mask_rest: [u64; 15],
     /// Special flags.
     pub sa_flags: c_int,
     /// Non-POSIX, see <https://www.man7.org/linux/man-pages/man2/sigaction.2.html>.
@@ -90,10 +96,17 @@ pub struct sigaction {
     /// intended to use this to store the location of the trampoline code and
     /// setting the `SA_RESTORER` flag in `sa_flags`.
     pub sa_restorer: Option<unsafe extern "C" fn()>,
-    /// Set of signals to be blocked during execution of the signal handling
-    /// function.
-    pub sa_mask: sigset_t,
 }
+
+// The layout of musl 1.2.5 for aarch64 (series 0.10): the handler at 0, the
+// mask of 128 bytes at 8, the flags at 136, the restorer at 144, 152 bytes.
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(core::mem::offset_of!(sigaction, sa_mask) == 8);
+    assert!(core::mem::offset_of!(sigaction, sa_flags) == 136);
+    assert!(core::mem::offset_of!(sigaction, sa_restorer) == 144);
+    assert!(core::mem::size_of::<sigaction>() == 152);
+};
 
 #[repr(C)]
 #[derive(Clone)]
@@ -602,6 +615,7 @@ pub extern "C" fn signal(
         sa_flags: c_int::try_from(SA_RESTART).expect("contant value within c_int::MAX"),
         sa_restorer: None, // set by platform if applicable
         sa_mask: sigset_t::default(),
+        __sa_mask_rest: [0; 15],
     };
     let mut old_sa = mem::MaybeUninit::uninit();
     if unsafe { sigaction(sig, &raw const sa, old_sa.as_mut_ptr()) } < 0 {
@@ -774,6 +788,7 @@ pub unsafe extern "C" fn sigset(
                 sa_flags: c_int::from(0),
                 sa_restorer: None, // set by platform if applicable
                 sa_mask: sigset_t::default(),
+                __sa_mask_rest: [0; 15],
             };
             unsafe { sigemptyset(&raw mut sa.sa_mask) };
             if unsafe { sigaction(sig, &raw const sa, old_sa.as_mut_ptr()) } < 0

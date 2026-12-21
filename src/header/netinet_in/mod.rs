@@ -22,7 +22,7 @@ pub struct in_addr {
 }
 
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/basedefs/netinet_in.h.html>.
-#[repr(C)]
+#[repr(C, align(4))]
 pub struct in6_addr {
     pub s6_addr: [u8; 16],
 }

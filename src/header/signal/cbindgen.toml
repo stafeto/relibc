@@ -37,16 +37,21 @@ after_includes = """
 typedef struct siginfo siginfo_t;
 typedef struct ucontext ucontext_t;
 typedef struct mcontext mcontext_t;
-typedef long sig_atomic_t;
+typedef int sig_atomic_t;
 
 struct sigaction {
   union {
     void (*sa_handler)(int);
     void (*sa_sigaction)(int, siginfo_t *, void *);
   };
+  // The layout of musl 1.2.5 (aarch64): the mask has 128 bytes, of which
+  // sigset_t is the first eight.
+  union {
+    sigset_t sa_mask;
+    unsigned long __sa_mask_words[16];
+  };
   int sa_flags;
   void (*sa_restorer)(void);
-  sigset_t sa_mask;
 };
 """
 language = "C"

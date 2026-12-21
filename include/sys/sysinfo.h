@@ -19,7 +19,8 @@ struct sysinfo {
     unsigned long totalhigh;
     unsigned long freehigh;
     unsigned int mem_unit;
-    char _f[20 - 2 * sizeof(long) - sizeof(int)];
+    /* The room of musl 1.2.5 (368 bytes in all). */
+    char __reserved[256];
 };
 
 /* Fills in the time since boot; the system keeps no other figures here. */

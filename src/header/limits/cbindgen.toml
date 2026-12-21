@@ -4,10 +4,10 @@
 include_guard = "_RELIBC_LIMITS_H"
 after_includes = """
 #include <bits/limits/ptdi.h> // for PTHREAD_DESTRUCTOR_ITERATIONS
-#define NGROUPS_MAX 16 // the stafeto process record holds sixteen supplementary groups
-#define PATH_MAX 512 // the stafeto layer's limit; PATH_MAX in mod.rs is the same
-#define ARG_MAX 65536 // the stafeto layer's limit; ARG_MAX in mod.rs is the same
-#define PIPE_BUF 512 // the stafeto pipe service's atomic write; PIPE_BUF in mod.rs is the same
+#define NGROUPS_MAX 32 // musl 1.2.5; NGROUPS_MAX in mod.rs is the same
+#define PATH_MAX 4096 // musl 1.2.5; PATH_MAX in mod.rs is the same
+#define ARG_MAX 131072 // musl 1.2.5; ARG_MAX in mod.rs is the same
+#define PIPE_BUF 4096 // musl 1.2.5; PIPE_BUF in mod.rs is the same
 #define SYMLINK_MAX 511 // the longest link the stafeto file service keeps; SYMLINK_MAX in mod.rs is the same
 #define SYMLOOP_MAX 32 // the links the stafeto file service follows; SYMLOOP_MAX in mod.rs is the same
 #define NZERO 20 // the default nice value; _SC_NZERO in sysconf is the same

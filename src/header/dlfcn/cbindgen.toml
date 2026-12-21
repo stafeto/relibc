@@ -2,6 +2,10 @@
 #
 # There are no spec quotations relating to includes
 include_guard = "_RELIBC_DLFCN_H"
+after_includes = """
+// The handle of musl 1.2.5 that asks for the next definition after the caller's.
+#define RTLD_NEXT ((void *)-1)
+"""
 language = "C"
 style = "Type"
 no_includes = true

@@ -29,43 +29,51 @@ pub(crate) struct RlctAttr {
     pub inheritsched: c_uchar,
     pub schedpolicy: c_uchar,
     pub scope: c_uchar,
+    /// The priority of the scheduling parameter (the policies SCHED_OTHER,
+    /// SCHED_FIFO and SCHED_RR read it alone: SCHED_SPORADIC is refused, so
+    /// the other members of `sched_param` need no room here).
+    pub priority: c_int,
     pub guardsize: size_t,
     pub stacksize: size_t,
     pub stack: size_t,
-    pub param: sched_param,
-    /// Reserved for later members (a CPU mask, a signal mask), so that they
-    /// need no new ABI series. Zeroed by `pthread_attr_init`.
-    pub reserved: [u64; 2],
-    #[cfg(target_pointer_width = "32")]
-    _pad: [u8; 12],
+}
+
+impl RlctAttr {
+    /// The scheduling parameter of the attributes: the priority and zero in
+    /// every other member.
+    pub(crate) const fn param(&self) -> sched_param {
+        sched_param::with_priority(self.priority)
+    }
 }
 
 pub const PTHREAD_BARRIER_SERIAL_THREAD: c_int = -1;
 
-pub const PTHREAD_CANCEL_ASYNCHRONOUS: c_int = 0;
-pub const PTHREAD_CANCEL_ENABLE: c_int = 1;
-pub const PTHREAD_CANCEL_DEFERRED: c_int = 2;
-pub const PTHREAD_CANCEL_DISABLE: c_int = 3;
+// The values of musl 1.2.5 for aarch64 (series 0.10): programs built for musl
+// carry them as constants.
+pub const PTHREAD_CANCEL_ENABLE: c_int = 0;
+pub const PTHREAD_CANCEL_DISABLE: c_int = 1;
+pub const PTHREAD_CANCEL_DEFERRED: c_int = 0;
+pub const PTHREAD_CANCEL_ASYNCHRONOUS: c_int = 1;
 pub const PTHREAD_CANCELED: *mut c_void = (!0_usize) as *mut c_void;
 
-pub const PTHREAD_CREATE_DETACHED: c_int = 0;
-pub const PTHREAD_CREATE_JOINABLE: c_int = 1;
+pub const PTHREAD_CREATE_JOINABLE: c_int = 0;
+pub const PTHREAD_CREATE_DETACHED: c_int = 1;
 
 /// Specifies that the thread scheduling attributes shall be set to the
 /// corresponding values from this attributes object.
-pub const PTHREAD_EXPLICIT_SCHED: c_int = 0;
+pub const PTHREAD_EXPLICIT_SCHED: c_int = 1;
 /// Specifies that the thread scheduling attributes shall be inherited from the
 /// creating thread, and the scheduling attributes in the `attr` argument shall
 /// be ignored.
-pub const PTHREAD_INHERIT_SCHED: c_int = 1;
+pub const PTHREAD_INHERIT_SCHED: c_int = 0;
 
-pub const PTHREAD_MUTEX_DEFAULT: c_int = 0;
-pub const PTHREAD_MUTEX_ERRORCHECK: c_int = 1;
-pub const PTHREAD_MUTEX_NORMAL: c_int = 2;
-pub const PTHREAD_MUTEX_RECURSIVE: c_int = 3;
+pub const PTHREAD_MUTEX_NORMAL: c_int = 0;
+pub const PTHREAD_MUTEX_DEFAULT: c_int = PTHREAD_MUTEX_NORMAL;
+pub const PTHREAD_MUTEX_RECURSIVE: c_int = 1;
+pub const PTHREAD_MUTEX_ERRORCHECK: c_int = 2;
 
-pub const PTHREAD_MUTEX_ROBUST: c_int = 0;
-pub const PTHREAD_MUTEX_STALLED: c_int = 1;
+pub const PTHREAD_MUTEX_STALLED: c_int = 0;
+pub const PTHREAD_MUTEX_ROBUST: c_int = 1;
 
 pub const PTHREAD_PRIO_INHERIT: c_int = 1;
 
@@ -77,13 +85,13 @@ pub const PTHREAD_PRIO_PROTECT: c_int = 2;
 /// access to the memory where the condition variable is allocated, even if the
 /// condition variable is allocated in memory that is shared by multiple
 /// processes.
-pub const PTHREAD_PROCESS_SHARED: c_int = 0;
-pub const PTHREAD_PROCESS_PRIVATE: c_int = 1;
+pub const PTHREAD_PROCESS_PRIVATE: c_int = 0;
+pub const PTHREAD_PROCESS_SHARED: c_int = 1;
 
 /// Signifies process scheduling contention scope.
-pub const PTHREAD_SCOPE_PROCESS: c_int = 0;
+pub const PTHREAD_SCOPE_SYSTEM: c_int = 0;
 /// Signifies system scheduling contention scope.
-pub const PTHREAD_SCOPE_SYSTEM: c_int = 1;
+pub const PTHREAD_SCOPE_PROCESS: c_int = 1;
 
 pub mod attr;
 pub use self::attr::*;

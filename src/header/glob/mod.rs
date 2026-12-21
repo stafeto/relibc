@@ -48,13 +48,19 @@ pub const GLOB_NOMATCH: c_int = 3;
 #[derive(Debug)]
 #[repr(C)]
 pub struct glob_t {
+    // The members and their order are those of musl 1.2.5 (72 bytes).
     pub gl_pathc: size_t, // Count of paths matched by pattern (POSIX required field)
-    pub gl_offs: size_t,  // Slots to reserve at the beginning of gl_pathv (POSIX required field)
     pub gl_pathv: *mut *mut c_char, // Pointer to list of matched pathnames (POSIX required field)
+    pub gl_offs: size_t,  // Slots to reserve at the beginning of gl_pathv (POSIX required field)
+    __dummy1: c_int,
 
     // Opaque pointer to allocation data
     __opaque: *mut c_void, // Vec<*mut c_char>
+    __dummy2: [*mut c_void; 4],
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::size_of::<glob_t>() == 72);
 
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/glob.html>.
 #[linkage = "weak"] // GNU prefers its own glob e.g. in Make

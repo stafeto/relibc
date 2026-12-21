@@ -225,10 +225,15 @@ pub(super) fn sysconf_impl(name: c_int) -> c_long {
     // Values from musl which we can assume is correct.
     match name {
         _SC_CLK_TCK => 100,
+        // stafeto: what the layer takes (the header says musl's 131072).
         #[cfg(stafeto)]
-        _SC_ARG_MAX => ARG_MAX as c_long,
+        _SC_ARG_MAX => crate::header::limits::LAYER_ARG_MAX as c_long,
         // TODO: getrlimit
         _SC_CHILD_MAX => -1,
+        // stafeto: the process record holds sixteen groups (the header says musl's 32).
+        #[cfg(stafeto)]
+        _SC_NGROUPS_MAX => crate::header::limits::LAYER_NGROUPS_MAX as c_long,
+        #[cfg(not(stafeto))]
         _SC_NGROUPS_MAX => {
             c_long::try_from(NGROUPS_MAX).expect("constant value within c_long::MAX")
         }
@@ -426,7 +431,14 @@ pub(super) fn sysconf_impl(name: c_int) -> c_long {
         _SC_THREAD_ROBUST_PRIO_INHERIT => -1,
         _SC_THREAD_ROBUST_PRIO_PROTECT => -1,
         // TODO: Working getauxval
+        // stafeto: what the layer needs, which MINSIGSTKSZ and SIGSTKSZ say.
+        #[cfg(stafeto)]
+        _SC_MINSIGSTKSZ => 12288,
+        #[cfg(stafeto)]
+        _SC_SIGSTKSZ => 49152,
+        #[cfg(not(stafeto))]
         _SC_MINSIGSTKSZ => -1,
+        #[cfg(not(stafeto))]
         _SC_SIGSTKSZ => -1,
         _ => {
             platform::ERRNO.set(errno::EINVAL);

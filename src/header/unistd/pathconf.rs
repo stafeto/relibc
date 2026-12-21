@@ -4,7 +4,7 @@ use crate::{
     header::{
         errno,
         limits::{
-            FILESIZEBITS, LINK_MAX, MAX_CANON, MAX_INPUT, NAME_MAX, PATH_MAX, PIPE_BUF,
+            FILESIZEBITS, LINK_MAX, MAX_CANON, MAX_INPUT, NAME_MAX,
             POSIX_ALLOC_SIZE_MIN, SYMLINK_MAX,
         },
         unistd::_POSIX_VDISABLE,
@@ -88,8 +88,14 @@ fn pc(name: c_int) -> c_long {
         _PC_MAX_CANON => MAX_CANON,
         _PC_MAX_INPUT => MAX_INPUT,
         _PC_NAME_MAX => NAME_MAX.try_into().unwrap_or(-1),
-        _PC_PATH_MAX => PATH_MAX.try_into().unwrap_or(-1),
-        _PC_PIPE_BUF => PIPE_BUF,
+        #[cfg(stafeto)]
+        _PC_PATH_MAX => crate::header::limits::LAYER_PATH_MAX as c_long,
+        #[cfg(not(stafeto))]
+        _PC_PATH_MAX => crate::header::limits::PATH_MAX.try_into().unwrap_or(-1),
+        #[cfg(stafeto)]
+        _PC_PIPE_BUF => crate::header::limits::LAYER_PIPE_ATOMIC,
+        #[cfg(not(stafeto))]
+        _PC_PIPE_BUF => crate::header::limits::PIPE_BUF,
         _PC_CHOWN_RESTRICTED => 1,
         _PC_NO_TRUNC => 1,
         _PC_VDISABLE => _POSIX_VDISABLE.into(),

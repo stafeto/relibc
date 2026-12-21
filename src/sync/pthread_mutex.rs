@@ -73,13 +73,11 @@ const SPIN_COUNT: usize = 0;
 
 impl RlctMutex {
     pub(crate) const fn new(attr: &RlctMutexAttr) -> Result<Self, Errno> {
-        let RlctMutexAttr {
-            prioceiling,
-            protocol,
-            pshared,
-            robust,
-            ty,
-        } = *attr;
+        let prioceiling = attr.prioceiling as c_int;
+        let protocol = attr.protocol as c_int;
+        let pshared = attr.pshared();
+        let robust = attr.robust();
+        let ty = attr.ty as c_int;
 
         // Limit of this implementation: a PTHREAD_PRIO_INHERIT mutex shared
         // between processes would lend a level to a thread of another
@@ -110,10 +108,10 @@ impl RlctMutex {
             inner: AtomicUint::new(STATE_UNLOCKED),
             recursive_count: AtomicUint::new(0),
             ty: match ty {
-                PTHREAD_MUTEX_DEFAULT => Ty::Def,
+                // PTHREAD_MUTEX_DEFAULT is PTHREAD_MUTEX_NORMAL (0), as in musl.
+                PTHREAD_MUTEX_NORMAL => Ty::Normal,
                 PTHREAD_MUTEX_ERRORCHECK => Ty::Errck,
                 PTHREAD_MUTEX_RECURSIVE => Ty::Recursive,
-                PTHREAD_MUTEX_NORMAL => Ty::Normal,
 
                 _ => return Err(Errno(EINVAL)),
             },
@@ -456,11 +454,9 @@ impl RlctMutex {
 #[repr(u8)]
 #[derive(PartialEq)]
 enum Ty {
-    // The only difference between PTHREAD_MUTEX_NORMAL and PTHREAD_MUTEX_DEFAULT appears to be
-    // that "normal" mutexes deadlock if locked multiple times on the same thread, whereas
-    // "default" mutexes are UB in that case. So we can treat them as being the same type.
+    // PTHREAD_MUTEX_NORMAL and PTHREAD_MUTEX_DEFAULT are one value (0), as in musl; the
+    // zero object is a normal mutex.
     Normal,
-    Def,
 
     Errck,
     Recursive,

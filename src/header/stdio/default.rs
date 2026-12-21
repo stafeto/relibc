@@ -17,10 +17,7 @@ impl GlobalFile {
         } else {
             super::FileInnerWriter::Line(LineWriter::new_const(unsafe { file.get_ref() }))
         };
-        let mutex_attr = pthread::RlctMutexAttr {
-            ty: pthread::PTHREAD_MUTEX_RECURSIVE,
-            ..pthread::RlctMutexAttr::default_const()
-        };
+        let mutex_attr = pthread::RlctMutexAttr::recursive();
         let Ok(lock) = pthread::RlctMutex::new(&mutex_attr) else {
             unreachable!();
         };

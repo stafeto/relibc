@@ -100,8 +100,8 @@ pub struct addrinfo {
     ai_socktype: c_int,        /* SOCK_xxx */
     ai_protocol: c_int,        /* 0 or IPPROTO_xxx for IPv4 and IPv6 */
     ai_addrlen: socklen_t,     /* length of ai_addr */
+    ai_addr: *mut sockaddr,    /* binary address (musl 1.2.5 order: the address first) */
     ai_canonname: *mut c_char, /* canonical name for hostname */
-    ai_addr: *mut sockaddr,    /* binary address */
     ai_next: *mut addrinfo,    /* next structure in linked list */
 }
 struct WrappedAddrInfo {
@@ -207,7 +207,7 @@ pub const EAI_MEMORY: c_int = -10;
 pub const EAI_SYSTEM: c_int = -11;
 pub const EAI_OVERFLOW: c_int = -12;
 
-pub const NI_MAXHOST: c_int = 1025;
+pub const NI_MAXHOST: c_int = 255;
 pub const NI_MAXSERV: c_int = 32;
 
 pub const NI_NUMERICHOST: c_int = 0x0001;

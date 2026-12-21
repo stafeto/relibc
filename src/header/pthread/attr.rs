@@ -42,10 +42,7 @@ impl Default for RlctAttr {
             // TODO
             #[cfg(not(stafeto))]
             stacksize: 1024 * 1024,
-            param: sched_param::with_priority(0),
-            reserved: [0; 2],
-            #[cfg(target_pointer_width = "32")]
-            _pad: [0; 12],
+            priority: 0,
         }
     }
 }
@@ -153,7 +150,7 @@ pub unsafe extern "C" fn pthread_attr_getschedparam(
     attr: *const pthread_attr_t,
     param: *mut sched_param,
 ) -> c_int {
-    unsafe { param.write((*attr.cast::<RlctAttr>()).param) };
+    unsafe { param.write((*attr.cast::<RlctAttr>()).param()) };
     0
 }
 
@@ -371,7 +368,7 @@ pub unsafe extern "C" fn pthread_attr_setschedparam(
         return crate::header::errno::EINVAL;
     }
     unsafe {
-        (*attr.cast::<RlctAttr>()).param = priority;
+        (*attr.cast::<RlctAttr>()).priority = priority.sched_priority;
     }
     0
 }

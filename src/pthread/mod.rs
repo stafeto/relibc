@@ -159,7 +159,7 @@ pub(crate) unsafe fn create(
         if i32::from(attrs.inheritsched) == header::PTHREAD_EXPLICIT_SCHED {
             crate::platform::sys::thread_next_sched(
                 i32::from(attrs.schedpolicy),
-                &attrs.param,
+                &attrs.param(),
             )?;
         }
         NextSched
@@ -184,10 +184,16 @@ pub(crate) unsafe fn create(
     // A stack the application gave keeps its size: rounding it up to a page
     // would start the thread beyond the end of the memory it was given.
     // pthread_attr_setstack checked that both ends are 16-byte aligned.
+    // A size under what a thread needs to start (PTHREAD_STACK_MIN is the
+    // 2048 bytes of musl) gets that much.
+    const STACK_FLOOR: usize = 16 * 1024;
     let stack_size = if attrs.stack != 0 {
         attrs.stacksize
     } else {
-        attrs.stacksize.next_multiple_of(Sys::getpagesize())
+        attrs
+            .stacksize
+            .max(STACK_FLOOR)
+            .next_multiple_of(Sys::getpagesize())
     };
 
     // stafeto: the guard of a stack relibc maps is a hole just below it: no

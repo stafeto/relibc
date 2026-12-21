@@ -1726,8 +1726,8 @@ impl Pal for Sys {
             .fold(0usize, |sum, p| sum.saturating_add(p.iov_len));
         // Up to {PIPE_BUF} bytes go as one write: a pipe takes them whole,
         // and no other writer's bytes come between the parts.
-        if parts.len() > 1 && total <= crate::header::limits::PIPE_BUF as usize {
-            let mut bytes = [0u8; crate::header::limits::PIPE_BUF as usize];
+        if parts.len() > 1 && total <= crate::header::limits::LAYER_PIPE_ATOMIC as usize {
+            let mut bytes = [0u8; crate::header::limits::LAYER_PIPE_ATOMIC as usize];
             let mut at = 0;
             for part in parts {
                 unsafe {

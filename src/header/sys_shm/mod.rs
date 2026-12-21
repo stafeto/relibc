@@ -43,15 +43,21 @@ pub const SHM_FAILED: *mut c_void = -1isize as *mut c_void;
 
 #[repr(C)]
 pub struct shmid_ds {
+    // The layout of musl 1.2.5 for aarch64 (series 0.10): 112 bytes.
     pub shm_perm: ipc_perm,
     pub shm_segsz: size_t,
-    pub shm_lpid: pid_t,
-    pub shm_cpid: pid_t,
-    pub shm_nattch: shmatt_t,
     pub shm_atime: time_t,
     pub shm_dtime: time_t,
     pub shm_ctime: time_t,
+    pub shm_cpid: pid_t,
+    pub shm_lpid: pid_t,
+    pub shm_nattch: shmatt_t,
+    pub __pad1: core::ffi::c_ulong,
+    pub __pad2: core::ffi::c_ulong,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::size_of::<shmid_ds>() == 112);
 
 fn fail(errno: c_int) -> c_int {
     platform::ERRNO.set(errno);
