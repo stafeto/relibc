@@ -10,7 +10,7 @@ Should succeed:
 "*hello" matches ".hello"
 "/*hello" matches "/.hello"
 "[a!][a!]" matches "!a"
-"[\]]" matches "]"
+"[\]]" matches "\]"
 "[\\]" matches "\"
 "hello[/+]world" matches "hello/world"
 "hello world" matches "HELLO WORLD"

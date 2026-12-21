@@ -69,6 +69,7 @@ EXPECT_NAMES=\
 	fcntl/posix_fallocate \
 	features \
 	fnmatch \
+	fnmatch_musl \
 	glob \
 	iso646 \
 	libgen \
