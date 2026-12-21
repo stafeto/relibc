@@ -4,7 +4,7 @@ use alloc::{
     string::{String, ToString},
     vec::Vec,
 };
-use core::{cmp, ffi::VaList, fmt, num::FpCategory, ops::Range, slice};
+use core::{ffi::VaList, fmt, num::FpCategory, ops::Range, slice};
 
 use crate::{
     c_str::{self, CStr, NulStr},
@@ -490,40 +490,39 @@ fn float_string(float: c_double, precision: usize, trim: bool, alternate: bool) 
     string
 }
 
-fn float_exp(mut float: c_double) -> (c_double, isize) {
-    let mut exp: isize = 0;
-    while float.abs() >= 10.0 {
-        float /= 10.0;
-        exp += 1;
+/// The digits of `float` in the form of `%e` with `precision` digits after
+/// the point, and its exponent: both of the rounded value, exact for
+/// every digit.
+fn exp_string(float: c_double, precision: usize, trim: bool, alternate: bool) -> (String, isize) {
+    let text = format!("{:.p$e}", float, p = precision);
+    let (mantissa, exp) = text.split_once('e').unwrap_or((&text, "0"));
+    let mut string = String::from(mantissa);
+    if alternate && precision == 0 {
+        string.push('.');
+    } else if trim && string.contains('.') {
+        let keep = string.trim_end_matches('0').trim_end_matches('.').len();
+        string.truncate(keep);
     }
-    while float != 0.0 && float.abs() < 1.0 {
-        float *= 10.0;
-        exp -= 1;
-    }
-    (float, exp)
+    (string, exp.parse().unwrap_or(0))
 }
 
 #[expect(clippy::too_many_arguments)]
 fn fmt_float_exp<W: Write>(
     w: &mut W,
     exp_fmt: char,
-    trim: bool,
-    alternate: bool,
-    precision: usize,
-    float: c_double,
+    string: String,
     exp: isize,
     left: bool,
     pad_space: usize,
     pad_zero: usize,
 ) -> io::Result<()> {
-    let mut exp2 = exp;
+    let mut exp2 = exp.abs();
     let mut exp_len = 1;
     while exp2 >= 10 {
         exp2 /= 10;
         exp_len += 1;
     }
 
-    let string = float_string(float, precision, trim, alternate);
     let len = string.len() + 2 + 2.max(exp_len);
 
     pad(w, !left, b' ', len..pad_space)?;
@@ -953,7 +952,14 @@ pub(crate) unsafe fn inner_printf<T: c_str::Kind>(
             .precision
             .map(|n| unsafe { n.resolve(&mut varargs, &mut ap) })
             .filter(|&n| (n as c_int) >= 0);
-        let pad_zero = if zero { min_width } else { 0 };
+        // The 0 flag has no effect with a left-justified field, and none on
+        // an integer with a precision.
+        let integer = matches!(arg.fmtkind, FmtKind::Signed | FmtKind::Unsigned);
+        let pad_zero = if zero && !left && !(integer && precision.is_some()) {
+            min_width
+        } else {
+            0
+        };
         let signed_space = match pad_zero {
             0 => min_width as isize,
             _ => 0,
@@ -1020,10 +1026,10 @@ pub(crate) unsafe fn inner_printf<T: c_str::Kind>(
                 pad(w, !left, b' ', final_len..pad_space)?;
 
                 let bytes = if positive {
-                    if sign_reserve {
-                        w.write_all(b" ")?;
-                    } else if sign_always {
+                    if sign_always {
                         w.write_all(b"+")?;
+                    } else if sign_reserve {
+                        w.write_all(b" ")?;
                     }
                     string.as_bytes()
                 } else {
@@ -1055,50 +1061,41 @@ pub(crate) unsafe fn inner_printf<T: c_str::Kind>(
                     VaArg::ssize_t(i) => fmt_int::<size_t, T>(fmt, i.cast_unsigned()),
                     VaArg::wint_t(_) => unreachable!("this should not be possible"),
                 };
-                let zero = precision == Some(0) && string == "0";
-
-                // If this int is padded out to be larger than it is, don't
-                // add an extra zero if octal.
-                let no_precision = precision.map(|pad| pad < string.len()).unwrap_or(true);
-
-                let len;
-                let final_len = if zero {
-                    len = 0;
-                    0
+                // The digits: none for a zero with the precision zero.
+                let is_zero = string == "0";
+                let digits = if precision == Some(0) && is_zero {
+                    ""
                 } else {
-                    len = string.len();
-                    len.max(precision.unwrap_or(0))
-                        + if alternate && string != "0" {
-                            match fmt {
-                                'o' if no_precision => 1,
-                                'x' | 'X' => 2,
-                                'b' | 'B' if T::IS_THIN_NOT_WIDE => 2,
-                                _ => 0,
-                            }
-                        } else {
-                            0
-                        }
+                    string.as_str()
                 };
-
-                pad(w, !left, b' ', final_len..pad_space)?;
-
-                if alternate && string != "0" {
+                let prefix = if alternate && !is_zero {
                     match fmt {
-                        'o' if no_precision => w.write_all(b"0")?,
-                        'x' => w.write_all(b"0x")?,
-                        'X' => w.write_all(b"0X")?,
-                        'b' if T::IS_THIN_NOT_WIDE => w.write_all(b"0b")?,
-                        'B' if T::IS_THIN_NOT_WIDE => w.write_all(b"0B")?,
-                        _ => (),
+                        'x' => "0x",
+                        'X' => "0X",
+                        'b' if T::IS_THIN_NOT_WIDE => "0b",
+                        'B' if T::IS_THIN_NOT_WIDE => "0B",
+                        _ => "",
                     }
+                } else {
+                    ""
+                };
+                let mut zeros = precision.map_or(0, |p| p.saturating_sub(digits.len()));
+                // The alternate form of octal makes the first digit a zero.
+                if alternate && fmt == 'o' && zeros == 0 && !digits.starts_with('0') {
+                    zeros = 1;
                 }
-                pad(w, true, b'0', len..precision.unwrap_or(pad_zero))?;
-
-                if !zero {
-                    w.write_all(string.as_bytes())?;
+                let mut len = prefix.len() + zeros + digits.len();
+                // The 0 flag fills the width with zeros after the prefix.
+                if pad_zero > len {
+                    zeros += pad_zero - len;
+                    len = pad_zero;
                 }
 
-                pad(w, left, b' ', final_len..pad_space)?;
+                pad(w, !left, b' ', len..pad_space)?;
+                w.write_all(prefix.as_bytes())?;
+                pad(w, true, b'0', 0..zeros)?;
+                w.write_all(digits.as_bytes())?;
+                pad(w, left, b' ', len..pad_space)?;
             }
             FmtKind::Scientific => {
                 let float = match unsafe {
@@ -1109,12 +1106,10 @@ pub(crate) unsafe fn inner_printf<T: c_str::Kind>(
                     _ => panic!("this should not be possible"),
                 };
                 if float.is_finite() {
-                    let (float, exp) = float_exp(float);
                     let precision = precision.unwrap_or(6);
+                    let (string, exp) = exp_string(float, precision, false, alternate);
 
-                    fmt_float_exp(
-                        w, fmt, false, alternate, precision, float, exp, left, pad_space, pad_zero,
-                    )?;
+                    fmt_float_exp(w, fmt, string, exp, left, pad_space, pad_zero)?;
                 } else {
                     fmt_float_nonfinite(w, float, fmtcase.unwrap(), left, pad_space, pad_zero)?;
                 }
@@ -1186,27 +1181,21 @@ pub(crate) unsafe fn inner_printf<T: c_str::Kind>(
                     _ => panic!("this should not be possible"),
                 };
                 if float.is_finite() {
-                    let (log, exp) = float_exp(float);
                     // TODO: .is_uppercase()?
                     let exp_fmt = if fmt as u32 & 32 == 32 { 'e' } else { 'E' };
-                    let precision = precision.unwrap_or(6);
-                    let use_exp_format = exp < -4 || exp >= precision as isize;
+                    // The precision is the count of significant digits, at
+                    // least one. The exponent of the rounded value decides
+                    // the notation.
+                    let significant = precision.unwrap_or(6).max(1);
+                    let (_, exp) = exp_string(float, significant - 1, false, false);
+                    let use_exp_format = exp < -4 || exp >= significant as isize;
 
                     if use_exp_format {
-                        // Length of integral part will always be 1 here,
-                        // because that's how x/floor(log10(x)) works
-                        let precision = precision.saturating_sub(1);
-                        fmt_float_exp(
-                            w, exp_fmt, !alternate, alternate, precision, log, exp, left,
-                            pad_space, pad_zero,
-                        )?;
+                        let (string, exp) =
+                            exp_string(float, significant - 1, !alternate, alternate);
+                        fmt_float_exp(w, exp_fmt, string, exp, left, pad_space, pad_zero)?;
                     } else {
-                        // Length of integral part will be the exponent of
-                        // the unused logarithm, unless the exponent is
-                        // negative which in case the integral part must
-                        // of course be 0, 1 in length
-                        let len = 1 + cmp::max(0, exp).cast_unsigned();
-                        let precision = precision.saturating_sub(len);
+                        let precision = (significant as isize - 1 - exp).max(0) as usize;
                         fmt_float_normal(
                             w, !alternate, alternate, precision, float, left, pad_space, pad_zero,
                         )?;
@@ -1251,8 +1240,30 @@ pub(crate) unsafe fn inner_printf<T: c_str::Kind>(
                         pad(w, left, b' ', string.len()..pad_space)?;
                     } else {
                         let mut len = 0;
-                        while unsafe { *ptr.add(len) } != 0 && len < max {
-                            len += 1;
+                        if T::IS_THIN_NOT_WIDE {
+                            while unsafe { *ptr.add(len) } != 0 && len < max {
+                                len += 1;
+                            }
+                        } else {
+                            // For a wide result the precision counts the
+                            // characters of the multibyte string.
+                            let mut chars = 0;
+                            while unsafe { *ptr.add(len) } != 0 && chars < max {
+                                let lead = unsafe { *ptr.add(len) } as u8;
+                                let step = match lead {
+                                    0xc0..=0xdf => 2,
+                                    0xe0..=0xef => 3,
+                                    0xf0..=0xf7 => 4,
+                                    _ => 1,
+                                };
+                                // A cut-off sequence ends at the terminator.
+                                let mut taken = 1;
+                                while taken < step && unsafe { *ptr.add(len + taken) } != 0 {
+                                    taken += 1;
+                                }
+                                len += taken;
+                                chars += 1;
+                            }
                         }
 
                         pad(w, !left, b' ', len..pad_space)?;

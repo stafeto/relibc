@@ -1815,6 +1815,10 @@ pub unsafe extern "C" fn vsnprintf(
     format: *const c_char,
     ap: va_list,
 ) -> c_int {
+    // An empty result still ends the buffer.
+    if n > 0 {
+        unsafe { *s = 0 };
+    }
     unsafe {
         printf::printf(
             &mut platform::StringWriter(s, n),
@@ -1832,6 +1836,10 @@ pub unsafe extern "C" fn snprintf(
     format: *const c_char,
     __valist: ...
 ) -> c_int {
+    // An empty result still ends the buffer.
+    if n > 0 {
+        unsafe { *s = 0 };
+    }
     unsafe {
         printf::printf(
             &mut platform::StringWriter(s, n),

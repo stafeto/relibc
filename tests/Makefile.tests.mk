@@ -113,6 +113,7 @@ EXPECT_NAMES=\
 	stdio/ungetc_multiple \
 	stdio/fscanf_offby1 \
 	stdio/fscanf \
+	stdio/printf_flags \
 	stdio/printf_neg_pad \
 	stdlib/a64l \
 	stdlib/alloc \
