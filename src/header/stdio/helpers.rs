@@ -83,10 +83,7 @@ pub fn _fdopen(fd: c_int, mode: CStr) -> Result<Box<FILE>, Errno> {
 
     let file = File::new(fd);
     let writer = BufWriter::new(unsafe { file.get_ref() });
-    const MUTEX_ATTR: pthread::RlctMutexAttr = pthread::RlctMutexAttr {
-        ty: pthread::PTHREAD_MUTEX_RECURSIVE,
-        ..pthread::RlctMutexAttr::default_const()
-    };
+    const MUTEX_ATTR: pthread::RlctMutexAttr = pthread::RlctMutexAttr::recursive();
     Ok(Box::new(FILE {
         lock: pthread::RlctMutex::new(&MUTEX_ATTR).unwrap(),
         file,

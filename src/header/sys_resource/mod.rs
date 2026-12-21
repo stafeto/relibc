@@ -178,7 +178,12 @@ pub struct rusage {
     ///
     /// Involuntary context switches.
     pub ru_nivcsw: c_long,
+    /// The room of musl 1.2.5 (272 bytes in all).
+    pub __reserved: [c_long; 16],
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::size_of::<rusage>() == 272);
 
 /// Identifies the `who` argument as a process ID.
 pub const PRIO_PROCESS: c_int = 0;

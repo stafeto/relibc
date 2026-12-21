@@ -182,6 +182,8 @@ pub unsafe extern "C" fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *m
             platform::auxv_defs::{AT_BASE, AT_PHDR, AT_PHNUM},
         };
         let program = (&raw const fixed::PROGRAM).cast_mut().cast::<c_void>();
+        // RTLD_NEXT (musl's ((void *)-1)) wants the definition after the
+        // caller's, which a search of the global scope cannot tell apart.
         if !handle.is_null() && handle != program {
             ERROR.store(fixed::NO_HANDLE.as_ptr() as usize, Ordering::SeqCst);
             return ptr::null_mut();

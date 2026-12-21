@@ -12,18 +12,36 @@ use crate::{
 
 use core::sync::atomic::{AtomicU32 as AtomicUint, Ordering};
 
+/// The attributes of a condition in the 4 bytes of musl's `pthread_condattr_t`
+/// (the zero object is the default: CLOCK_REALTIME, PTHREAD_PROCESS_PRIVATE).
+#[repr(C)]
 #[derive(Clone, Copy)]
 pub struct CondAttr {
-    pub clock: clockid_t,
-    pub pshared: i32,
+    clock: u16,
+    pshared: u16,
+}
+
+impl CondAttr {
+    pub fn clock(&self) -> clockid_t {
+        clockid_t::from(self.clock)
+    }
+    pub fn set_clock(&mut self, clock: clockid_t) {
+        self.clock = clock as u16;
+    }
+    pub fn pshared(&self) -> i32 {
+        i32::from(self.pshared)
+    }
+    pub fn set_pshared(&mut self, pshared: i32) {
+        self.pshared = pshared as u16;
+    }
 }
 
 impl Default for CondAttr {
     fn default() -> Self {
         Self {
             // defaults according to POSIX
-            clock: CLOCK_REALTIME,            // for timedwait
-            pshared: PTHREAD_PROCESS_PRIVATE, // TODO
+            clock: CLOCK_REALTIME as u16,            // for timedwait
+            pshared: PTHREAD_PROCESS_PRIVATE as u16, // TODO
         }
     }
 }

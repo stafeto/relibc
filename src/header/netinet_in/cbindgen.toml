@@ -16,6 +16,7 @@
 # bits/arpainet.h brings in inttypes.h
 sys_includes = ["sys/socket.h"]
 after_includes = """
+#define __relibc_aligned(n) __attribute__((aligned(n)))
 #include <bits/arpainet.h> // for htonl, htons, ntohl, ntohs
 """
 include_guard = "_RELIBC_NETINET_IN_H"
@@ -116,6 +117,10 @@ include = [
 
 [export.rename]
 "sockaddr_storage" = "struct sockaddr_storage"
+
+# in6_addr is aligned to 4 as in musl 1.2.5 (a union with uint32_t).
+[layout]
+aligned_n = "__relibc_aligned"
 
 [enum]
 prefix_with_name = true

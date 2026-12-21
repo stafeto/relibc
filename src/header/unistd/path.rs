@@ -6,7 +6,7 @@ use arrayvec::ArrayVec;
 
 use crate::{
     c_str::CStr,
-    header::limits::PATH_MAX,
+    header::limits::PATH_BUF,
     platform::types::c_char,
 };
 
@@ -29,15 +29,15 @@ impl<'a> PathSearchIter<'a> {
 }
 
 impl<'a> Iterator for PathSearchIter<'a> {
-    type Item = ArrayVec<u8, PATH_MAX>;
+    type Item = ArrayVec<u8, PATH_BUF>;
 
     fn next(&mut self) -> Option<Self::Item> {
         for path in &mut self.path_splits {
             let len = path.len() + self.file_bytes.len() + 2;
-            if len > PATH_MAX {
+            if len > PATH_BUF {
                 continue;
             }
-            let mut program: ArrayVec<u8, PATH_MAX> = ArrayVec::new();
+            let mut program: ArrayVec<u8, PATH_BUF> = ArrayVec::new();
             program.try_extend_from_slice(path).unwrap();
             program.push(b'/');
             program.try_extend_from_slice(self.file_bytes).unwrap();

@@ -14,7 +14,7 @@ use crate::{
     },
     platform::{
         self, ipc,
-        types::{c_char, c_int, c_long, c_uint, clockid_t, mode_t},
+        types::{c_char, c_int, c_uint, clockid_t, mode_t},
     },
     sync::Mutex,
 };
@@ -119,13 +119,16 @@ fn named_id(sem: *mut sem_t) -> Option<u64> {
 }
 
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/basedefs/semaphore.h.html>.
-// TODO: Statically verify size and align
+// The size and the alignment are those of musl 1.2.5 for aarch64.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub union sem_t {
-    pub size: [c_char; 4],
-    pub align: c_long,
+    pub size: [c_char; 32],
+    pub align: c_int,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::size_of::<sem_t>() == 32 && core::mem::align_of::<sem_t>() == 4);
 pub type RlctSempahore = crate::sync::Semaphore;
 
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/sem_close.html>.

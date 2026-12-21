@@ -7,14 +7,14 @@ use crate::platform::types::{c_char, c_int};
 /// The input string does not match the specified pattern.
 pub const FNM_NOMATCH: c_int = 1;
 
+/// A slash in the string matches only a slash in the pattern.
+pub const FNM_PATHNAME: c_int = 1;
 /// Disable backslash escaping.
-pub const FNM_NOESCAPE: c_int = 1;
-/// Backslash in the input string only matches backlash in pattern.
-pub const FNM_PATHNAME: c_int = 2;
+pub const FNM_NOESCAPE: c_int = 2;
 /// Leading period in input string only matches period in pattern.
 pub const FNM_PERIOD: c_int = 4;
 /// Compare input string and pattern in a case-insensitive manner.
-pub const FNM_CASEFOLD: c_int = 8;
+pub const FNM_CASEFOLD: c_int = 0x10;
 /// Equivalent to `FNM_CASEFOLD`.
 pub const FNM_IGNORECASE: c_int = FNM_CASEFOLD;
 // TODO: FNM_EXTMATCH (Non-POSIX)

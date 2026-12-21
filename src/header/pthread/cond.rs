@@ -78,11 +78,11 @@ pub unsafe extern "C" fn pthread_cond_init(
         .copied()
         .unwrap_or_default();
 
-    if attr.clock != CLOCK_REALTIME && attr.clock != CLOCK_MONOTONIC {
+    if attr.clock() != CLOCK_REALTIME && attr.clock() != CLOCK_MONOTONIC {
         return crate::header::errno::EINVAL;
     }
 
-    unsafe { cond.cast::<RlctCond>().write(RlctCond::with_clock(attr.clock)) };
+    unsafe { cond.cast::<RlctCond>().write(RlctCond::with_clock(attr.clock())) };
 
     0
 }
@@ -252,7 +252,7 @@ pub unsafe extern "C" fn pthread_condattr_getclock(
     attr: *const pthread_condattr_t,
     clock_id: *mut clockid_t,
 ) -> c_int {
-    unsafe { core::ptr::write(clock_id, (*attr.cast::<RlctCondAttr>()).clock) };
+    unsafe { core::ptr::write(clock_id, (*attr.cast::<RlctCondAttr>()).clock()) };
     0
 }
 
@@ -275,7 +275,7 @@ pub unsafe extern "C" fn pthread_condattr_getpshared(
     attr: *const pthread_condattr_t,
     pshared: *mut c_int,
 ) -> c_int {
-    unsafe { core::ptr::write(pshared, (*attr.cast::<RlctCondAttr>()).pshared) };
+    unsafe { core::ptr::write(pshared, (*attr.cast::<RlctCondAttr>()).pshared()) };
     0
 }
 
@@ -321,7 +321,7 @@ pub unsafe extern "C" fn pthread_condattr_setclock(
     {
         return crate::header::errno::EINVAL;
     }
-    unsafe { (*attr.cast::<RlctCondAttr>()).clock = clock_id };
+    unsafe { (*attr.cast::<RlctCondAttr>()).set_clock(clock_id) };
     0
 }
 
@@ -342,7 +342,7 @@ pub unsafe extern "C" fn pthread_condattr_setpshared(
 ) -> c_int {
     match pshared {
         PTHREAD_PROCESS_SHARED | PTHREAD_PROCESS_PRIVATE => {
-            unsafe { (*attr.cast::<RlctCondAttr>()).pshared = pshared };
+            unsafe { (*attr.cast::<RlctCondAttr>()).set_pshared(pshared) };
             0
         }
         _ => crate::header::errno::EINVAL,

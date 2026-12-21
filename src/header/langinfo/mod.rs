@@ -102,95 +102,179 @@ static STRING_TABLE: [&[u8]; 81] = [
     b"Dec\0",       // ABALTMON_12
 ];
 
-// Item constants
-pub const CODESET: nl_item = 0;
-pub const D_T_FMT: nl_item = 1;
-pub const D_FMT: nl_item = 2;
-pub const T_FMT: nl_item = 3;
-pub const T_FMT_AMPM: nl_item = 4;
-pub const AM_STR: nl_item = 5;
-pub const PM_STR: nl_item = 6;
+// Item constants: the values of musl 1.2.5 (series 0.10), which a program built
+// for musl carries as numbers. ALTMON_* and ABALTMON_* are relibc's own and take
+// the numbers after musl's last item of the time category.
 
-pub const DAY_1: nl_item = 7;
-pub const DAY_2: nl_item = 8;
-pub const DAY_3: nl_item = 9;
-pub const DAY_4: nl_item = 10;
-pub const DAY_5: nl_item = 11;
-pub const DAY_6: nl_item = 12;
-pub const DAY_7: nl_item = 13;
+pub const CODESET: nl_item = 0xe;
+pub const D_T_FMT: nl_item = 0x20028;
+pub const D_FMT: nl_item = 0x20029;
+pub const T_FMT: nl_item = 0x2002a;
+pub const T_FMT_AMPM: nl_item = 0x2002b;
+pub const AM_STR: nl_item = 0x20026;
+pub const PM_STR: nl_item = 0x20027;
+pub const DAY_1: nl_item = 0x20007;
+pub const DAY_2: nl_item = 0x20008;
+pub const DAY_3: nl_item = 0x20009;
+pub const DAY_4: nl_item = 0x2000a;
+pub const DAY_5: nl_item = 0x2000b;
+pub const DAY_6: nl_item = 0x2000c;
+pub const DAY_7: nl_item = 0x2000d;
+pub const ABDAY_1: nl_item = 0x20000;
+pub const ABDAY_2: nl_item = 0x20001;
+pub const ABDAY_3: nl_item = 0x20002;
+pub const ABDAY_4: nl_item = 0x20003;
+pub const ABDAY_5: nl_item = 0x20004;
+pub const ABDAY_6: nl_item = 0x20005;
+pub const ABDAY_7: nl_item = 0x20006;
+pub const MON_1: nl_item = 0x2001a;
+pub const MON_2: nl_item = 0x2001b;
+pub const MON_3: nl_item = 0x2001c;
+pub const MON_4: nl_item = 0x2001d;
+pub const MON_5: nl_item = 0x2001e;
+pub const MON_6: nl_item = 0x2001f;
+pub const MON_7: nl_item = 0x20020;
+pub const MON_8: nl_item = 0x20021;
+pub const MON_9: nl_item = 0x20022;
+pub const MON_10: nl_item = 0x20023;
+pub const MON_11: nl_item = 0x20024;
+pub const MON_12: nl_item = 0x20025;
+pub const ABMON_1: nl_item = 0x2000e;
+pub const ABMON_2: nl_item = 0x2000f;
+pub const ABMON_3: nl_item = 0x20010;
+pub const ABMON_4: nl_item = 0x20011;
+pub const ABMON_5: nl_item = 0x20012;
+pub const ABMON_6: nl_item = 0x20013;
+pub const ABMON_7: nl_item = 0x20014;
+pub const ABMON_8: nl_item = 0x20015;
+pub const ABMON_9: nl_item = 0x20016;
+pub const ABMON_10: nl_item = 0x20017;
+pub const ABMON_11: nl_item = 0x20018;
+pub const ABMON_12: nl_item = 0x20019;
+pub const ERA: nl_item = 0x2002c;
+pub const ERA_D_FMT: nl_item = 0x2002e;
+pub const ERA_D_T_FMT: nl_item = 0x20030;
+pub const ERA_T_FMT: nl_item = 0x20031;
+pub const ALT_DIGITS: nl_item = 0x2002f;
+pub const RADIXCHAR: nl_item = 0x10000;
+pub const THOUSEP: nl_item = 0x10001;
+pub const YESEXPR: nl_item = 0x50000;
+pub const NOEXPR: nl_item = 0x50001;
+pub const YESSTR: nl_item = 0x50002; // Legacy
+pub const NOSTR: nl_item = 0x50003; // Legacy
+pub const CRNCYSTR: nl_item = 0x4000f;
+pub const ALTMON_1: nl_item = 0x20032;
+pub const ALTMON_2: nl_item = 0x20033;
+pub const ALTMON_3: nl_item = 0x20034;
+pub const ALTMON_4: nl_item = 0x20035;
+pub const ALTMON_5: nl_item = 0x20036;
+pub const ALTMON_6: nl_item = 0x20037;
+pub const ALTMON_7: nl_item = 0x20038;
+pub const ALTMON_8: nl_item = 0x20039;
+pub const ALTMON_9: nl_item = 0x2003a;
+pub const ALTMON_10: nl_item = 0x2003b;
+pub const ALTMON_11: nl_item = 0x2003c;
+pub const ALTMON_12: nl_item = 0x2003d;
+pub const ABALTMON_1: nl_item = 0x2003e;
+pub const ABALTMON_2: nl_item = 0x2003f;
+pub const ABALTMON_3: nl_item = 0x20040;
+pub const ABALTMON_4: nl_item = 0x20041;
+pub const ABALTMON_5: nl_item = 0x20042;
+pub const ABALTMON_6: nl_item = 0x20043;
+pub const ABALTMON_7: nl_item = 0x20044;
+pub const ABALTMON_8: nl_item = 0x20045;
+pub const ABALTMON_9: nl_item = 0x20046;
+pub const ABALTMON_10: nl_item = 0x20047;
+pub const ABALTMON_11: nl_item = 0x20048;
+pub const ABALTMON_12: nl_item = 0x20049;
 
-pub const ABDAY_1: nl_item = 14;
-pub const ABDAY_2: nl_item = 15;
-pub const ABDAY_3: nl_item = 16;
-pub const ABDAY_4: nl_item = 17;
-pub const ABDAY_5: nl_item = 18;
-pub const ABDAY_6: nl_item = 19;
-pub const ABDAY_7: nl_item = 20;
-
-pub const MON_1: nl_item = 21;
-pub const MON_2: nl_item = 22;
-pub const MON_3: nl_item = 23;
-pub const MON_4: nl_item = 24;
-pub const MON_5: nl_item = 25;
-pub const MON_6: nl_item = 26;
-pub const MON_7: nl_item = 27;
-pub const MON_8: nl_item = 28;
-pub const MON_9: nl_item = 29;
-pub const MON_10: nl_item = 30;
-pub const MON_11: nl_item = 31;
-pub const MON_12: nl_item = 32;
-
-pub const ABMON_1: nl_item = 33;
-pub const ABMON_2: nl_item = 34;
-pub const ABMON_3: nl_item = 35;
-pub const ABMON_4: nl_item = 36;
-pub const ABMON_5: nl_item = 37;
-pub const ABMON_6: nl_item = 38;
-pub const ABMON_7: nl_item = 39;
-pub const ABMON_8: nl_item = 40;
-pub const ABMON_9: nl_item = 41;
-pub const ABMON_10: nl_item = 42;
-pub const ABMON_11: nl_item = 43;
-pub const ABMON_12: nl_item = 44;
-
-pub const ERA: nl_item = 45;
-pub const ERA_D_FMT: nl_item = 46;
-pub const ERA_D_T_FMT: nl_item = 47;
-pub const ERA_T_FMT: nl_item = 48;
-pub const ALT_DIGITS: nl_item = 49;
-pub const RADIXCHAR: nl_item = 50;
-pub const THOUSEP: nl_item = 51;
-pub const YESEXPR: nl_item = 52;
-pub const NOEXPR: nl_item = 53;
-pub const YESSTR: nl_item = 54; // Legacy
-pub const NOSTR: nl_item = 55; // Legacy
-pub const CRNCYSTR: nl_item = 56;
-
-pub const ALTMON_1: nl_item = 57;
-pub const ALTMON_2: nl_item = 58;
-pub const ALTMON_3: nl_item = 59;
-pub const ALTMON_4: nl_item = 60;
-pub const ALTMON_5: nl_item = 61;
-pub const ALTMON_6: nl_item = 62;
-pub const ALTMON_7: nl_item = 63;
-pub const ALTMON_8: nl_item = 64;
-pub const ALTMON_9: nl_item = 65;
-pub const ALTMON_10: nl_item = 66;
-pub const ALTMON_11: nl_item = 67;
-pub const ALTMON_12: nl_item = 68;
-
-pub const ABALTMON_1: nl_item = 69;
-pub const ABALTMON_2: nl_item = 70;
-pub const ABALTMON_3: nl_item = 71;
-pub const ABALTMON_4: nl_item = 72;
-pub const ABALTMON_5: nl_item = 73;
-pub const ABALTMON_6: nl_item = 74;
-pub const ABALTMON_7: nl_item = 75;
-pub const ABALTMON_8: nl_item = 76;
-pub const ABALTMON_9: nl_item = 77;
-pub const ABALTMON_10: nl_item = 78;
-pub const ABALTMON_11: nl_item = 79;
-pub const ABALTMON_12: nl_item = 80;
+/// The place of an item in the string table.
+fn table_index(item: nl_item) -> Option<usize> {
+    Some(match item {
+        0xe => 0,
+        0x10000 => 50,
+        0x10001 => 51,
+        0x20000 => 14,
+        0x20001 => 15,
+        0x20002 => 16,
+        0x20003 => 17,
+        0x20004 => 18,
+        0x20005 => 19,
+        0x20006 => 20,
+        0x20007 => 7,
+        0x20008 => 8,
+        0x20009 => 9,
+        0x2000a => 10,
+        0x2000b => 11,
+        0x2000c => 12,
+        0x2000d => 13,
+        0x2000e => 33,
+        0x2000f => 34,
+        0x20010 => 35,
+        0x20011 => 36,
+        0x20012 => 37,
+        0x20013 => 38,
+        0x20014 => 39,
+        0x20015 => 40,
+        0x20016 => 41,
+        0x20017 => 42,
+        0x20018 => 43,
+        0x20019 => 44,
+        0x2001a => 21,
+        0x2001b => 22,
+        0x2001c => 23,
+        0x2001d => 24,
+        0x2001e => 25,
+        0x2001f => 26,
+        0x20020 => 27,
+        0x20021 => 28,
+        0x20022 => 29,
+        0x20023 => 30,
+        0x20024 => 31,
+        0x20025 => 32,
+        0x20026 => 5,
+        0x20027 => 6,
+        0x20028 => 1,
+        0x20029 => 2,
+        0x2002a => 3,
+        0x2002b => 4,
+        0x2002c => 45,
+        0x2002e => 46,
+        0x2002f => 49,
+        0x20030 => 47,
+        0x20031 => 48,
+        0x20032 => 57,
+        0x20033 => 58,
+        0x20034 => 59,
+        0x20035 => 60,
+        0x20036 => 61,
+        0x20037 => 62,
+        0x20038 => 63,
+        0x20039 => 64,
+        0x2003a => 65,
+        0x2003b => 66,
+        0x2003c => 67,
+        0x2003d => 68,
+        0x2003e => 69,
+        0x2003f => 70,
+        0x20040 => 71,
+        0x20041 => 72,
+        0x20042 => 73,
+        0x20043 => 74,
+        0x20044 => 75,
+        0x20045 => 76,
+        0x20046 => 77,
+        0x20047 => 78,
+        0x20048 => 79,
+        0x20049 => 80,
+        0x4000f => 56,
+        0x50000 => 52,
+        0x50001 => 53,
+        0x50002 => 54,
+        0x50003 => 55,
+        _ => return None,
+    })
+}
 
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/nl_langinfo.html>.
 ///
@@ -203,8 +287,8 @@ pub const ABALTMON_12: nl_item = 80;
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nl_langinfo(item: nl_item) -> *mut c_char {
     // Validate the item and perform the lookup
-    let ptr = if item < STRING_TABLE.len() {
-        STRING_TABLE[item].as_ptr().cast::<c_char>()
+    let ptr = if let Some(index) = table_index(item) {
+        STRING_TABLE[index].as_ptr().cast::<c_char>()
     } else {
         // Return a pointer to an empty string if the item is invalid
         c"".as_ptr().cast::<c_char>()

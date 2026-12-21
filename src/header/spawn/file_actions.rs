@@ -22,11 +22,17 @@ pub enum Action {
 
 struct FileActions(Vec<Action>);
 
+// The object holds 80 bytes, as in musl 1.2.5: 72 and the alignment word.
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::size_of::<posix_spawn_file_actions_t>() == 80);
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::size_of::<FileActions>() <= 72);
+
 /// A spawn file actions object.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct posix_spawn_file_actions_t {
-    __relibc_internal_size: [c_uchar; 24],
+    __relibc_internal_size: [c_uchar; 72],
     __relibc_internal_align: size_t,
 }
 

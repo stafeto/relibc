@@ -396,11 +396,8 @@ impl FILE {
     /// thread of the child.
     #[cfg(stafeto)]
     pub(crate) fn reset_lock_after_fork(&mut self) {
-        use crate::header::pthread::{PTHREAD_MUTEX_RECURSIVE, RlctMutexAttr};
-        const MUTEX_ATTR: RlctMutexAttr = RlctMutexAttr {
-            ty: PTHREAD_MUTEX_RECURSIVE,
-            ..RlctMutexAttr::default_const()
-        };
+        use crate::header::pthread::RlctMutexAttr;
+        const MUTEX_ATTR: RlctMutexAttr = RlctMutexAttr::recursive();
         if let Ok(lock) = RlctMutex::new(&MUTEX_ATTR) {
             self.lock = lock;
         }
@@ -690,7 +687,12 @@ pub unsafe extern "C" fn fgetpos(stream: *mut FILE, pos: *mut fpos_t) -> c_int {
     if off < 0 {
         return -1;
     }
-    unsafe { *pos = off };
+    unsafe {
+        *pos = fpos_t {
+            __pos: off,
+            __reserved: 0,
+        }
+    };
     0
 }
 
@@ -1038,7 +1040,7 @@ pub unsafe fn fseek_locked(stream: &mut FILE, mut off: off_t, whence: c_int) -> 
 /// Seek to a position `pos` in the file from the beginning of the file
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fsetpos(stream: *mut FILE, pos: *const fpos_t) -> c_int {
-    unsafe { fseeko(stream, *pos, SEEK_SET) }
+    unsafe { fseeko(stream, (*pos).__pos, SEEK_SET) }
 }
 
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/ftell.html>.
