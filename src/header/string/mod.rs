@@ -637,7 +637,7 @@ unsafe fn inner_strstr(
     needle: *const c_char,
     mask: c_char,
 ) -> *mut c_char {
-    while unsafe { *haystack } != 0 {
+    loop {
         let mut i = 0;
         loop {
             if unsafe { *needle.offset(i) } == 0 {
@@ -651,9 +651,12 @@ unsafe fn inner_strstr(
             i += 1;
         }
 
+        // The empty needle matches at the terminator of the haystack too.
+        if unsafe { *haystack } == 0 {
+            return ptr::null_mut();
+        }
         haystack = unsafe { haystack.add(1) };
     }
-    ptr::null_mut()
 }
 
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/strstr.html>.
