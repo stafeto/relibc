@@ -41,7 +41,7 @@ pub struct semid_ds {
     pub sem_ctime: time_t,
     // The layout of musl 1.2.5 for aarch64 (series 0.10): 88 bytes.
     pub sem_nsems: c_ushort,
-    pub __sem_nsems_pad: [u8; 6],
+    pub __sem_nsems_pad: [core::ffi::c_uchar; 6],
     pub __unused3: c_long,
     pub __unused4: c_long,
 }
