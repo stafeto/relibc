@@ -175,6 +175,7 @@ EXPECT_NAMES=\
 	time/macros \
 	time/mktime \
 	time/strftime \
+	time/strftime_flags \
 	time/strptime \
 	time/time \
 	time/timegm \

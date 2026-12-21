@@ -2,14 +2,13 @@
 //
 // See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/strftime.html>.
 
-use alloc::string::String;
+use alloc::{format, string::String, vec::Vec};
 
 use super::tm;
 use crate::{
     c_str::CStr,
-    casting::{CCharPtrToU8, U8PtrToCCharPtr},
     platform::{
-        self, WriteByte,
+        WriteByte,
         types::{c_char, size_t},
     },
 };
@@ -45,246 +44,228 @@ unsafe fn langinfo_to_str(item: nl_item) -> &'static str {
 ///
 /// Use `langinfo` for locale-based day/month names,
 /// but still hard-codes other aspects of the "C" locale (like numeric/date
-/// formats) and ignores `%E` / `%O` variations.
+/// formats) and ignores `%E` / `%O` variations. The flags `-`, `_` and `0`
+/// choose the padding of a number; `+` and a width apply to `%C`, `%F`, `%G`
+/// and `%Y`.
 pub unsafe fn strftime<W: WriteByte>(w: &mut W, format: *const c_char, t: *const tm) -> size_t {
-    /// Helper that actually parses the format string and writes output.
-    pub unsafe fn inner_strftime<W: WriteByte>(
-        w: &mut W,
-        mut format: *const c_char,
-        t: *const tm,
-    ) -> bool {
-        macro_rules! w {
-            (byte $b:expr) => {{
-                if w.write_u8($b).is_err() {
-                    return false;
-                }
-            }};
-            (char $chr:expr) => {{
-                if w.write_char($chr).is_err() {
-                    return false;
-                }
-            }};
-            (recurse $fmt:expr) => {{
-                let mut tmp = String::with_capacity($fmt.len() + 1);
-                tmp.push_str($fmt);
-                tmp.push('\0');
-
-                if unsafe { !inner_strftime(w, U8PtrToCCharPtr::cast_mut(tmp.as_ptr()), t) } {
-                    return false;
-                }
-            }};
-            ($str:expr) => {{
-                if w.write_str($str).is_err() {
-                    return false;
-                }
-            }};
-            ($fmt:expr, $($args:expr),+) => {{
-                // Could use write!() if we didn't need the exact count
-                if write!(w, $fmt, $($args),+).is_err() {
-                    return false;
-                }
-            }};
-        }
-
-        while unsafe { *format } != 0 {
-            // If the character isn't '%', just copy it out.
-            if unsafe { CCharPtrToU8::from_const(format) } != b'%' {
-                w!(byte unsafe { CCharPtrToU8::from_const(format) });
-                format = unsafe { format.add(1) };
-                continue;
-            }
-
-            // Skip '%'
-            format = unsafe { format.add(1) };
-
-            // POSIX says '%E' and '%O' can modify numeric formats for locales,
-            // but we ignore them in this minimal "C" locale approach.
-            if unsafe { CCharPtrToU8::from_const(format) } == b'E'
-                || unsafe { CCharPtrToU8::from_const(format) } == b'O'
-            {
-                format = unsafe { format.add(1) };
-            }
-
-            match unsafe { CCharPtrToU8::from_const(format) } {
-                // Literal '%'
-                b'%' => w!(byte b'%'),
-
-                // Newline and tab expansions
-                b'n' => w!(byte b'\n'),
-                b't' => w!(byte b'\t'),
-
-                // Abbreviated weekday name: %a
-                b'a' => {
-                    // `ABDAY_1 + tm_wday` is the correct langinfo ID for abbreviated weekdays
-                    let s = unsafe { langinfo_to_str(ABDAY_1 + (*t).tm_wday as usize) };
-                    w!(s);
-                }
-
-                // Full weekday name: %A
-                b'A' => {
-                    // `DAY_1 + tm_wday` is the correct langinfo ID for full weekdays
-                    let s = unsafe { langinfo_to_str(DAY_1 + (*t).tm_wday as usize) };
-                    w!(s);
-                }
-
-                // Abbreviated month name: %b or %h
-                b'b' | b'h' => {
-                    let s = unsafe { langinfo_to_str(ABMON_1 + (*t).tm_mon as usize) };
-                    w!(s);
-                }
-
-                // Full month name: %B
-                b'B' => {
-                    let s = unsafe { langinfo_to_str(MON_1 + (*t).tm_mon as usize) };
-                    w!(s);
-                }
-
-                // Century: %C
-                b'C' => w!("{:02}", (i64::from(unsafe { (*t).tm_year }) + 1900).div_euclid(100)),
-
-                // Date and time of the C locale: %c => %a %b %e %H:%M:%S %Y
-                b'c' => w!(recurse "%a %b %e %H:%M:%S %Y"),
-
-                // ISO 8601 year of the week: %G, and its last two digits: %g
-                b'G' => w!("{}", iso_week(unsafe { &*t }).1),
-                b'g' => w!("{:02}", iso_week(unsafe { &*t }).1.rem_euclid(100)),
-
-                // Day of month: %d
-                b'd' => w!("{:02}", unsafe { (*t).tm_mday }),
-
-                // %D => same as %m/%d/%y
-                b'D' => w!(recurse "%m/%d/%y"),
-
-                // Day of month, space-padded: %e
-                b'e' => w!("{:2}", unsafe { (*t).tm_mday }),
-
-                // ISO 8601 date: %F => %Y-%m-%d
-                b'F' => w!(recurse "%Y-%m-%d"),
-
-                // Hour (00-23): %H
-                b'H' => w!("{:02}", unsafe { (*t).tm_hour }),
-
-                // Hour (01-12): %I
-                b'I' => w!("{:02}", (unsafe { (*t).tm_hour } + 12 - 1) % 12 + 1),
-
-                // Day of year: %j
-                b'j' => w!("{:03}", unsafe { (*t).tm_yday } + 1),
-
-                // etc.
-                b'k' => w!("{:2}", unsafe { (*t).tm_hour }),
-                b'l' => w!("{:2}", (unsafe { (*t).tm_hour } + 12 - 1) % 12 + 1),
-                b'm' => w!("{:02}", unsafe { (*t).tm_mon } + 1),
-                b'M' => w!("{:02}", unsafe { (*t).tm_min }),
-
-                // AM/PM (uppercase): %p
-                b'p' => {
-                    // Get "AM" / "PM" from langinfo
-                    if unsafe { (*t).tm_hour } < 12 {
-                        w!(unsafe { langinfo_to_str(AM_STR) });
-                    } else {
-                        w!(unsafe { langinfo_to_str(PM_STR) });
-                    }
-                }
-
-                // am/pm (lowercase): %P
-                b'P' => {
-                    // Convert the AM_STR / PM_STR to lowercase
-                    if unsafe { (*t).tm_hour } < 12 {
-                        let am = unsafe { langinfo_to_str(AM_STR) }.to_ascii_lowercase();
-                        w!(&am);
-                    } else {
-                        let pm = unsafe { langinfo_to_str(PM_STR) }.to_ascii_lowercase();
-                        w!(&pm);
-                    }
-                }
-
-                // 12-hour clock with seconds + AM/PM: %r => %I:%M:%S %p
-                b'r' => w!(recurse "%I:%M:%S %p"),
-
-                // 24-hour clock without seconds: %R => %H:%M
-                b'R' => w!(recurse "%H:%M"),
-
-                // Seconds since the Epoch: %s => calls mktime() to convert tm to time_t
-                b's' => w!("{}", unsafe { super::mktime(t.cast_mut()) }),
-
-                // Seconds (00-60): %S (unchanged)
-                b'S' => w!("{:02}", unsafe { (*t).tm_sec }),
-
-                // 24-hour clock with seconds: %T => %H:%M:%S
-                b'T' => w!(recurse "%H:%M:%S"),
-
-                // Weekday (1-7, Monday=1): %u
-                b'u' => w!("{}", (unsafe { (*t).tm_wday } + 7 - 1) % 7 + 1),
-
-                // Sunday-based week of year: %U
-                b'U' => w!(
-                    "{:02}",
-                    (unsafe { (*t).tm_yday } + 7 - unsafe { (*t).tm_wday }) / 7
-                ),
-
-                // ISO-8601 week of year
-                b'V' => w!("{:02}", iso_week(unsafe { &*t }).0),
-
-                // Weekday (0-6, Sunday=0): %w
-                b'w' => w!("{}", unsafe { (*t).tm_wday }),
-
-                // Monday-based week of year: %W
-                b'W' => w!(
-                    "{:02}",
-                    (unsafe { (*t).tm_yday } + 7 - (unsafe { (*t).tm_wday } + 6) % 7) / 7
-                ),
-
-                // US format date: %m/%d/%y.
-                b'x' => w!(recurse "%m/%d/%y"),
-
-                // US format time: %H:%M:%S
-                b'X' => w!(recurse "%T"),
-
-                // Last two digits of year: %y
-                b'y' => w!("{:02}", unsafe { (*t).tm_year } % 100),
-
-                // Full year: %Y
-                b'Y' => w!("{}", unsafe { (*t).tm_year } + 1900),
-
-                // Timezone offset: %z
-                b'z' => {
-                    let offset = unsafe { (*t).tm_gmtoff };
-                    let (sign, offset) = if offset < 0 {
-                        ('-', -offset)
-                    } else {
-                        ('+', offset)
-                    };
-                    let mins = offset.div_euclid(60);
-                    let min = mins.rem_euclid(60);
-                    let hour = mins.div_euclid(60);
-                    w!("{}{:02}{:02}", sign, hour, min)
-                }
-
-                // Timezone name: %Z
-                b'Z' => w!(
-                    "{}",
-                    unsafe { CStr::from_ptr((*t).tm_zone) }.to_str().unwrap()
-                ),
-
-                // Date+time+TZ: %+
-                b'+' => w!(recurse "%a %b %d %T %Z %Y"),
-
-                // Unrecognized format specifier => fail
-                _ => return false,
-            }
-
-            // Move past the format specifier
-            format = unsafe { format.add(1) };
-        }
-        true
-    }
-
-    // Wrap the writer in a CountingWriter to return how many bytes were written.
-    let mut cw = platform::CountingWriter::new(w);
-    if unsafe { !inner_strftime(&mut cw, format, t) } {
+    let format = unsafe { CStr::from_ptr(format) }.to_bytes();
+    let mut out = Vec::new();
+    if !unsafe { format_into(&mut out, format, &*t) } {
         return 0;
     }
-    cw.written
+    for &byte in &out {
+        if w.write_u8(byte).is_err() {
+            return 0;
+        }
+    }
+    out.len()
+}
+
+/// The text of a signed number: `pad` is `-` (none), `_` (spaces) or `0`.
+fn number(val: i64, width: usize, pad: u8) -> String {
+    match pad {
+        b'-' => format!("{val}"),
+        b'_' => format!("{val:width$}"),
+        _ => format!("{val:0width$}"),
+    }
+}
+
+fn name(item: nl_item, index: i32, count: i32) -> String {
+    if (0..count).contains(&index) {
+        String::from(unsafe { langinfo_to_str(item + index as usize) })
+    } else {
+        String::from("?")
+    }
+}
+
+/// Seconds of a broken-down time read as UTC, without the limits of the
+/// range of `time_t` for the year.
+fn utc_seconds(t: &tm) -> i64 {
+    let month0 = i64::from(t.tm_mon);
+    let year = i64::from(t.tm_year) + 1900 + month0.div_euclid(12);
+    let month = month0.rem_euclid(12) + 1;
+    // Days from civil, counted from 1970-01-01 (H. Hinnant's algorithm).
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468 + i64::from(t.tm_mday) - 1;
+    days * 86400 + i64::from(t.tm_hour) * 3600 + i64::from(t.tm_min) * 60 + i64::from(t.tm_sec)
+}
+
+/// The text of one conversion `spec`, or `None` when it is unknown.
+/// `pad` is the padding flag (0 when absent).
+unsafe fn conversion(spec: u8, t: &tm, pad: u8) -> Option<String> {
+    let num = |val: i64, width: usize, default: u8| {
+        number(val, width, if pad != 0 { pad } else { default })
+    };
+    let year = i64::from(t.tm_year) + 1900;
+    let hour12 = i64::from((t.tm_hour + 12 - 1).rem_euclid(12) + 1);
+    Some(match spec {
+        b'%' => String::from("%"),
+        b'n' => String::from("\n"),
+        b't' => String::from("\t"),
+        b'a' => name(ABDAY_1, t.tm_wday, 7),
+        b'A' => name(DAY_1, t.tm_wday, 7),
+        b'b' | b'h' => name(ABMON_1, t.tm_mon, 12),
+        b'B' => name(MON_1, t.tm_mon, 12),
+        b'C' => num(year.div_euclid(100), 2, b'0'),
+        b'c' => return format_string(b"%a %b %e %H:%M:%S %Y", t),
+        b'D' | b'x' => return format_string(b"%m/%d/%y", t),
+        b'd' => num(i64::from(t.tm_mday), 2, b'0'),
+        b'e' => num(i64::from(t.tm_mday), 2, b'_'),
+        b'F' => return format_string(b"%+4Y-%m-%d", t),
+        b'G' | b'Y' => {
+            let val = if spec == b'G' { iso_week(t).1 } else { year };
+            if val >= 10000 {
+                format!("+{val}")
+            } else {
+                num(val, 4, b'0')
+            }
+        }
+        b'g' => num(iso_week(t).1.rem_euclid(100), 2, b'0'),
+        b'H' => num(i64::from(t.tm_hour), 2, b'0'),
+        b'I' => num(hour12, 2, b'0'),
+        b'j' => num(i64::from(t.tm_yday) + 1, 3, b'0'),
+        b'k' => num(i64::from(t.tm_hour), 2, b'_'),
+        b'l' => num(hour12, 2, b'_'),
+        b'm' => num(i64::from(t.tm_mon) + 1, 2, b'0'),
+        b'M' => num(i64::from(t.tm_min), 2, b'0'),
+        b'p' | b'P' => {
+            let text = unsafe { langinfo_to_str(if t.tm_hour < 12 { AM_STR } else { PM_STR }) };
+            if spec == b'P' {
+                text.to_ascii_lowercase()
+            } else {
+                String::from(text)
+            }
+        }
+        b'r' => return format_string(b"%I:%M:%S %p", t),
+        b'R' => return format_string(b"%H:%M", t),
+        // Seconds since the Epoch. The local time zone applies for the years
+        // mktime handles; the far years count as UTC.
+        b's' => {
+            if (-100_000..100_000).contains(&t.tm_year) {
+                let mut copy = unsafe { core::ptr::read(t) };
+                num(i64::from(unsafe { super::mktime(&mut copy) }), 1, b'0')
+            } else {
+                num(utc_seconds(t) - i64::from(t.tm_gmtoff), 1, b'0')
+            }
+        }
+        b'S' => num(i64::from(t.tm_sec), 2, b'0'),
+        b'T' | b'X' => return format_string(b"%H:%M:%S", t),
+        b'u' => num(i64::from((t.tm_wday + 7 - 1) % 7 + 1), 1, b'0'),
+        b'U' => num(i64::from((t.tm_yday + 7 - t.tm_wday) / 7), 2, b'0'),
+        b'V' => num(iso_week(t).0, 2, b'0'),
+        b'w' => num(i64::from(t.tm_wday), 1, b'0'),
+        b'W' => num(i64::from((t.tm_yday + 7 - (t.tm_wday + 6) % 7) / 7), 2, b'0'),
+        b'y' => num((i64::from(t.tm_year) % 100 + 100) % 100, 2, b'0'),
+        b'z' => {
+            let offset = i64::from(t.tm_gmtoff);
+            let (sign, offset) = if offset < 0 { ('-', -offset) } else { ('+', offset) };
+            let mins = offset / 60;
+            format!("{}{:02}{:02}", sign, mins / 60, mins % 60)
+        }
+        b'Z' => {
+            if t.tm_zone.is_null() {
+                String::new()
+            } else {
+                String::from(
+                    unsafe { CStr::from_ptr(t.tm_zone) }
+                        .to_str()
+                        .unwrap_or_default(),
+                )
+            }
+        }
+        _ => return None,
+    })
+}
+
+fn format_string(format: &[u8], t: &tm) -> Option<String> {
+    let mut out = Vec::new();
+    if unsafe { format_into(&mut out, format, t) } {
+        String::from_utf8(out).ok()
+    } else {
+        None
+    }
+}
+
+/// Formats `format` into `out`; false when a conversion is unknown.
+unsafe fn format_into(out: &mut Vec<u8>, format: &[u8], t: &tm) -> bool {
+    let mut i = 0;
+    while i < format.len() {
+        if format[i] != b'%' {
+            out.push(format[i]);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        let at = |k: usize| format.get(k).copied().unwrap_or(0);
+        let mut pad = 0;
+        if matches!(at(i), b'-' | b'_' | b'0') {
+            pad = at(i);
+            i += 1;
+        }
+        // `+` is a flag for %C, %F, %G and %Y; `%+` alone is the date format.
+        let mut digits_end = i + usize::from(at(i) == b'+');
+        let plus = at(i) == b'+';
+        let mut width = 0usize;
+        while at(digits_end).is_ascii_digit() {
+            width = width.saturating_mul(10).saturating_add(usize::from(at(digits_end) - b'0'));
+            digits_end += 1;
+        }
+        let wide = matches!(at(digits_end), b'C' | b'F' | b'G' | b'Y');
+        let (plus, width) = if wide {
+            let had_digits = digits_end > i + usize::from(plus);
+            (plus, if width == 0 && had_digits { 1 } else { width })
+        } else {
+            (false, 0)
+        };
+        if wide {
+            i = digits_end;
+        }
+        if matches!(at(i), b'E' | b'O') {
+            i += 1;
+        }
+        let spec = at(i);
+        i += 1;
+        let text = if spec == b'+' {
+            format_string(b"%a %b %d %T %Z %Y", t)
+        } else {
+            unsafe { conversion(spec, t, pad) }
+        };
+        let Some(text) = text else {
+            return false;
+        };
+        let text = text.as_bytes();
+        if width == 0 {
+            out.extend_from_slice(text);
+            continue;
+        }
+        // Width and plus: trim the sign and the leading zeros, then decide
+        // the sign and the zeros from the digits that are left.
+        let mut body = text;
+        if matches!(body.first(), Some(b'+' | b'-')) {
+            body = &body[1..];
+        }
+        while body.len() > 1 && body[0] == b'0' && body[1].is_ascii_digit() {
+            body = &body[1..];
+        }
+        let k = body.len();
+        let mut width = width.max(k);
+        let digits = body.iter().take_while(|b| b.is_ascii_digit()).count();
+        if t.tm_year < -1900 {
+            out.push(b'-');
+            width -= 1;
+        } else if plus && digits + (width - k) >= if spec == b'C' { 3 } else { 5 } {
+            out.push(b'+');
+            width -= 1;
+        }
+        out.extend(core::iter::repeat_n(b'0', width.saturating_sub(k)));
+        out.extend_from_slice(body);
+    }
+    true
 }
 
 /// The weekday of the last day of `year` (0 Sunday) counted the way ISO 8601
