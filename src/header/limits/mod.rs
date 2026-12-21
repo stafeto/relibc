@@ -188,17 +188,16 @@ pub const LINK_MAX: c_long = 127;
 #[cfg(stafeto)]
 pub const LINK_MAX: c_long = 384;
 /// Maximum number of bytes that is guaranteed to be atomic when writing to a
-/// pipe. The stafeto pipe service takes such a write in one message, at
-/// the minimum of POSIX ({_POSIX_PIPE_BUF}, `proto_pipe::ATOMIC`);
-/// limits.h defines the same value (cbindgen.toml).
-/// 512 as before: the pipe service writes that much whole (musl says 4096; the
-/// pipe grows to it in stafeto#1112).
+/// pipe. The stafeto service takes a page in one turn (`proto_pipe::ATOMIC`).
+#[cfg(stafeto)]
+pub const PIPE_BUF: c_long = 4096;
+#[cfg(not(stafeto))]
 pub const PIPE_BUF: c_long = 512;
 /// stafeto: the bytes the pipe service writes whole (`proto_pipe::ATOMIC`),
 /// which `pathconf(_PC_PIPE_BUF)` says; the layer joins the parts of a
 /// `writev` that fit it into one write.
 #[cfg(stafeto)]
-pub(crate) const LAYER_PIPE_ATOMIC: c_long = 512;
+pub(crate) const LAYER_PIPE_ATOMIC: c_long = PIPE_BUF;
 /// Minimum number of bits needed to represent, as a signed integer value, the
 /// maximum size of a regular file allowed in the specified directory.
 pub const FILESIZEBITS: c_long = 64;
