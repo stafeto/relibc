@@ -255,57 +255,49 @@ pub unsafe extern "C" fn inet_ntop(
     dst
 }
 
-/// The text of an IPv6 address: eight groups of hexadecimal digits, the
-/// longest run of zero groups (two or more) as `::`, and a dotted tail for
-/// an IPv4-mapped address.
+/// The text of an IPv6 address: groups of hexadecimal digits, the first
+/// longest run of two or more zero groups as `::` (RFC 5952), and a dotted
+/// tail for an IPv4-mapped address.
 fn ntop6(a: &[u8]) -> String {
+    let mapped = a[..10].iter().all(|&b| b == 0) && a[10] == 0xff && a[11] == 0xff;
+    let count = if mapped { 6 } else { 8 };
     let group = |i: usize| u16::from(a[2 * i]) << 8 | u16::from(a[2 * i + 1]);
-    let mut text = if a[..10].iter().all(|&b| b == 0) && a[10] == 0xff && a[11] == 0xff {
-        format!(
-            "{:x}:{:x}:{:x}:{:x}:{:x}:{:x}:{}.{}.{}.{}",
-            group(0),
-            group(1),
-            group(2),
-            group(3),
-            group(4),
-            group(5),
-            a[12],
-            a[13],
-            a[14],
-            a[15]
-        )
-    } else {
-        format!(
-            "{:x}:{:x}:{:x}:{:x}:{:x}:{:x}:{:x}:{:x}",
-            group(0),
-            group(1),
-            group(2),
-            group(3),
-            group(4),
-            group(5),
-            group(6),
-            group(7)
-        )
-    }
-    .into_bytes();
-    // Replace the longest match of (^0|:)[:0]{2,} by "::".
-    let (mut best, mut max) = (0, 2);
-    for i in 0..text.len() {
-        if i != 0 && text[i] != b':' {
+    let (mut best, mut best_len) = (0, 0);
+    let mut i = 0;
+    while i < count {
+        if group(i) != 0 {
+            i += 1;
             continue;
         }
-        let run = text[i..].iter().take_while(|&&b| b == b':' || b == b'0').count();
-        if run > max {
-            best = i;
-            max = run;
+        let start = i;
+        while i < count && group(i) == 0 {
+            i += 1;
+        }
+        if i - start > best_len {
+            (best, best_len) = (start, i - start);
         }
     }
-    if max > 3 {
-        text[best] = b':';
-        text[best + 1] = b':';
-        text.drain(best + 2..best + max);
+    let mut text = String::new();
+    let mut i = 0;
+    while i < count {
+        if best_len >= 2 && i == best {
+            text.push_str("::");
+            i += best_len;
+            continue;
+        }
+        if !text.is_empty() && !text.ends_with(':') {
+            text.push(':');
+        }
+        text.push_str(&format!("{:x}", group(i)));
+        i += 1;
     }
-    String::from_utf8(text).unwrap_or_default()
+    if mapped {
+        if !text.ends_with(':') {
+            text.push(':');
+        }
+        text.push_str(&format!("{}.{}.{}.{}", a[12], a[13], a[14], a[15]));
+    }
+    text
 }
 
 /// Reads the byte at `i` of the NUL-terminated string `s`.

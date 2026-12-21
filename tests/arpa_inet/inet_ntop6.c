@@ -21,6 +21,8 @@ int main(void) {
     check("0:1:2:3:4:5:6:7", "0:1:2:3:4:5:6:7");
     check("::ffff:192.168.1.1", "::ffff:192.168.1.1");
     check("1:0:2:0:3:0:4:5", "1:0:2:0:3:0:4:5");
+    /* Of two runs of the same length the first is the one left out. */
+    check("0:0:89ab:cdef:cafe:0:0:beef", "::89ab:cdef:cafe:0:0:beef");
     unsigned char addr[16] = {0};
     char small[3];
     errno = 0;
