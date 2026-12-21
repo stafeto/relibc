@@ -117,6 +117,7 @@ EXPECT_NAMES=\
 	stdio/fscanf \
 	stdio/printf_flags \
 	stdio/scanf_pushback \
+	stdio/memstream_rewrite \
 	stdio/printf_neg_pad \
 	stdlib/a64l \
 	stdlib/alloc \
