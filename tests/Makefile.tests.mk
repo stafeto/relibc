@@ -228,6 +228,7 @@ EXPECT_NAMES=\
 	wchar/wcstod \
 	wchar/wcstok \
 	wchar/wcstol \
+	wchar/wcstol_limits \
 	wchar/wcstoimax \
 	wchar/wcstoumax \
 	wchar/wcscasecmp \

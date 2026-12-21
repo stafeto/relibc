@@ -141,99 +141,45 @@ macro_rules! skipws {
 macro_rules! wcsto_impl {
     ($type:ident, $ws:expr, $endptr:expr, $base:expr) => {{
         use $crate::c_str::WStr;
-        let mut endptr: Option<&mut *mut wchar_t> = $endptr;
-        let mut ws = $ws;
-        ws = ws.trim_start_whitespace();
-
-        let mut set_endptr = |ws: WStr| {
-            if let Some(ref mut end) = endptr {
-                // This is stupid, but apparently strto* functions want
-                // const input but mut output, yet the man page says
-                // "stores the address of the first invalid character in *endptr"
-                // so obviously it doesn't want us to clone it.
-                **end = ws.as_ptr().cast_mut();
-            }
-        };
-
-        let has_minus = if let Some((sign, rest)) = ws.split_first_char() {
-            match sign {
-                '-' => {
-                    ws = rest;
-                    true
-                }
-                '+' => {
-                    ws = rest;
-                    false
-                }
-                _ => false,
-            }
-        } else {
-            false
-        };
-
+        let ws: WStr = $ws;
+        let endptr: Option<&mut *mut wchar_t> = $endptr;
+        let parsed = $crate::header::wchar::wcsto_parse(ws.as_ptr(), $base);
+        if let Some(end) = endptr {
+            *end = parsed.end.cast_mut();
+        }
+        if parsed.invalid_base {
+            platform::ERRNO.set(EINVAL);
+            return 0;
+        }
         let type_is_signed = $type::MIN != 0;
-
-        let mut base = $base;
-
-        if let Some((zero, rest)) = ws.split_first_char()
-            && zero == '0'
-            && (base == 0 || base == 16)
-            && let Some((hex, after)) = rest.split_first_char()
-            && (hex == 'x' || hex == 'X')
-        {
-            ws = after;
-            base = 16;
-        } else if let Some((zero, rest)) = ws.split_first_char()
-            && zero == '0'
-            && base == 0
-        {
-            ws = rest;
-            base = 8;
-        } else if base == 0 {
-            base = 10;
-        } else {
-            match base {
-                2..=36 => {}
-                _ => {
-                    platform::ERRNO.set(EINVAL);
-                    set_endptr(ws);
-                    return 0;
-                }
+        let max = $type::MAX as u64;
+        let magnitude = parsed.magnitude;
+        // The limits are those of musl's intscan: a signed type reaches
+        // MAX + 1 below zero; an unsigned type takes any magnitude that
+        // fits in 64 bits and negates it.
+        let (clamped, value) = if parsed.overflow {
+            (true, if type_is_signed && parsed.negative { $type::MIN } else { $type::MAX })
+        } else if type_is_signed {
+            if !parsed.negative && magnitude > max {
+                (true, $type::MAX)
+            } else if parsed.negative && magnitude > max + 1 {
+                (true, $type::MIN)
+            } else if parsed.negative {
+                (false, (magnitude as $type).wrapping_neg())
+            } else {
+                (false, magnitude as $type)
             }
+        } else if magnitude > max {
+            (true, $type::MAX)
+        } else if parsed.negative {
+            (false, (magnitude as $type).wrapping_neg())
+        } else {
+            (false, magnitude as $type)
+        };
+        if clamped {
+            platform::ERRNO.set(ERANGE);
         }
-
-        let mut result: $type = 0;
-        while let Some((first, rest)) = ws.split_first_char()
-            && let Some(digit) = first.to_digit(u32::try_from(base).expect("base within limits"))
-        {
-            let new = result
-                .checked_mul($type::try_from(base).expect("base within limits"))
-                .and_then(|result| {
-                    if has_minus && type_is_signed {
-                        result.checked_sub(
-                            $type::try_from(digit).expect("single digit never overflows"),
-                        )
-                    } else {
-                        result.checked_add(
-                            $type::try_from(digit).expect("single digit never overflows"),
-                        )
-                    }
-                });
-            result = match new {
-                Some(new) => new,
-                None => {
-                    platform::ERRNO.set(ERANGE);
-                    return !0;
-                }
-            };
-
-            ws = rest;
-        }
-        if has_minus && !type_is_signed {
-            result = $type::MAX - result + 1;
-        }
-        set_endptr(ws);
-        result
+        value
     }};
 }
 

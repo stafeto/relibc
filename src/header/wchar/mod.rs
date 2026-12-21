@@ -933,6 +933,77 @@ pub unsafe extern "C" fn wcstok(
     wcs
 }
 
+/// The result of reading the integer at the start of a wide string.
+pub struct WcsParse {
+    pub negative: bool,
+    /// The digits as a number, `u64::MAX` after an overflow.
+    pub magnitude: u64,
+    pub overflow: bool,
+    pub invalid_base: bool,
+    /// The first wide character not read, or the start of the string when
+    /// there is no number.
+    pub end: *const wchar_t,
+}
+
+/// Reads white space, a sign, the prefix of the base and the digits, as
+/// `strtol` does (musl's `intscan`): `0x` without a hexadecimal digit after
+/// it ends the number after its zero.
+pub fn wcsto_parse(start: *const wchar_t, base: c_int) -> WcsParse {
+    let at = |p: *const wchar_t, i: usize| unsafe { *p.add(i) } as u32;
+    let digit = |c: u32| char::from_u32(c).and_then(|c| c.to_digit(36));
+    let mut p = start;
+    let mut parsed = WcsParse {
+        negative: false,
+        magnitude: 0,
+        overflow: false,
+        invalid_base: false,
+        end: start,
+    };
+    if base == 1 || !(0..=36).contains(&base) {
+        parsed.invalid_base = true;
+        return parsed;
+    }
+    while char::from_u32(at(p, 0)).is_some_and(|c| c.is_ascii_whitespace()) {
+        p = unsafe { p.add(1) };
+    }
+    if at(p, 0) == '+' as u32 || at(p, 0) == '-' as u32 {
+        parsed.negative = at(p, 0) == '-' as u32;
+        p = unsafe { p.add(1) };
+    }
+    let mut base = base as u32;
+    if (base == 0 || base == 16) && at(p, 0) == '0' as u32 {
+        if (at(p, 1) | 0x20) == 'x' as u32 && digit(at(p, 2)).is_some_and(|d| d < 16) {
+            p = unsafe { p.add(2) };
+            base = 16;
+        } else if base == 0 {
+            base = 8;
+        } else {
+            base = 16;
+        }
+    } else if base == 0 {
+        base = 10;
+    }
+    if !digit(at(p, 0)).is_some_and(|d| d < base) {
+        return parsed;
+    }
+    while let Some(d) = digit(at(p, 0)).filter(|&d| d < base) {
+        match parsed
+            .magnitude
+            .checked_mul(u64::from(base))
+            .and_then(|m| m.checked_add(u64::from(d)))
+        {
+            Some(m) if !parsed.overflow => parsed.magnitude = m,
+            _ => {
+                parsed.overflow = true;
+                parsed.magnitude = u64::MAX;
+            }
+        }
+        p = unsafe { p.add(1) };
+    }
+    parsed.end = p;
+    parsed
+}
+
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/wcstol.html>.
 ///
 /// Converts the initial portion of the wide-character string pointed to by
