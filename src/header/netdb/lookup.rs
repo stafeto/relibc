@@ -349,6 +349,12 @@ fn parse_revdns_answer(data: &[u8]) -> Vec<u8> {
             return vec![0];
         }
         index = cursor + offset + 1;
+        // A label that runs past the data (a missing terminator, or a length
+        // byte that points beyond it) leaves no byte of the output to hold
+        // its dot.
+        if index > length {
+            return vec![0];
+        }
         // First byte was skipped so index is one less
         output[index - 1] = b'.';
         cursor = index;
@@ -429,6 +435,16 @@ mod tests {
     const EMPTY_RESPONSE: &[u8] = &[0];
     const EXPECTED_EMPTY_RESPONSE: &str = "\0";
     const EXPECTED_EMPTY_RESPONSE_RT: &str = "";
+
+    #[test]
+    fn a_label_past_the_end_of_the_data_gives_the_empty_name() {
+        // Found by fuzzing: the length byte 6 of the second label points past
+        // the data, and the dot went to a byte the output does not have.
+        assert_eq!(parse_revdns_answer(&[3, b'd', b'n', b's', 6, 0, 0, b'r']), [0]);
+        // No terminating zero label.
+        assert_eq!(parse_revdns_answer(&[3, b'd', b'n', b's']), [0]);
+        assert_eq!(parse_revdns_answer(&[9, b'a']), [0]);
+    }
 
     #[test]
     fn dns_response_dns_google() {
