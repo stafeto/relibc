@@ -78,6 +78,8 @@ EXPECT_NAMES=\
 	malloc/usable_size \
 	math \
 	regex \
+	regex_ranges \
+	regex_startend \
 	semaphore/lock \
 	setjmp \
 	sigaction \
@@ -98,6 +100,7 @@ EXPECT_NAMES=\
 	stdio/mutex \
 	stdio/popen \
 	stdio/printf \
+	stdio/printf_small_exp \
 	stdio/putc_unlocked \
 	stdio/rename \
 	stdio/renameat \
@@ -189,6 +192,7 @@ EXPECT_NAMES=\
 	unistd/ftruncate \
 	unistd/getopt \
 	unistd/getopt_long \
+	unistd/getopt_optional \
 	unistd/nice \
 	unistd/pipe \
 	unistd/readlinkat \

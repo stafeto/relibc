@@ -496,7 +496,7 @@ fn float_exp(mut float: c_double) -> (c_double, isize) {
         float /= 10.0;
         exp += 1;
     }
-    while f64::EPSILON < float.abs() && float.abs() < 1.0 {
+    while float != 0.0 && float.abs() < 1.0 {
         float *= 10.0;
         exp -= 1;
     }
