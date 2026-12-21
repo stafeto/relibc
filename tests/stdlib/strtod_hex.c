@@ -19,6 +19,8 @@ int main(void) {
     assert(strtod("1e+", &end) == 1.0 && strcmp(end, "e+") == 0);
     assert(signbit(strtod("-0x1p-1100", NULL)));
     errno = 0;
+    assert(strtod("-abc", &end) == 0.0 && strcmp(end, "-abc") == 0 && errno == 0);
+    assert(strtold("x", &end) == 0.0L && errno == 0);
     assert(isinf(strtod("1e+1000000", NULL)) && errno == ERANGE);
     assert(isinf(strtod("-INFINITY", &end)) && *end == '\0');
     assert(isnan(strtod("nan(abc_1)x", &end)) && strcmp(end, "x") == 0);

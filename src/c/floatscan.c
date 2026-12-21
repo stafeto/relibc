@@ -533,8 +533,11 @@ static long double scan_string(const char *s, char **end, int prec)
     f.buf = f.rpos = (const unsigned char *)s;
     f.shcnt = 0;
     shlim(&f, 0);
+    int saved = errno;
     long double y = __floatscan(&f, prec, 1);
     long cnt = shcnt(&f);
+    /* A text with no number leaves errno as it was. */
+    if (!cnt) errno = saved;
     if (end) *end = cnt ? (char *)s + cnt : (char *)s;
     return y;
 }
