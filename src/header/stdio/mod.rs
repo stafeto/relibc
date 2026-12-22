@@ -2025,3 +2025,8 @@ fn untrack(stream: *mut FILE) {
     }
 }
 
+/// Non-POSIX (BSD), see <https://www.man7.org/linux/man-pages/man3/setbuffer.3.html>.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn setbuffer(stream: *mut FILE, buf: *mut c_char, size: size_t) {
+    unsafe { setvbuf(stream, buf, if buf.is_null() { _IONBF } else { _IOFBF }, size) };
+}

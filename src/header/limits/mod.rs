@@ -86,6 +86,7 @@ pub const SSIZE_MAX: ssize_t = 0x7FFF_FFFF;
 pub const SSIZE_MAX: ssize_t = 0x7FFF_FFFF_FFFF_FFFF;
 pub const UCHAR_MAX: c_uchar = 0xFF;
 pub const USHRT_MAX: c_ushort = 0xFFFF;
+/// cbindgen:ignore
 pub const UINT_MAX: c_uint = 0xFFFFFFFF;
 
 #[cfg(target_pointer_width = "32")]

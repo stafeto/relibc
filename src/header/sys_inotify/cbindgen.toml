@@ -1,0 +1,11 @@
+include_guard = "_RELIBC_SYS_INOTIFY_H"
+after_includes = """
+#include <stdint.h>
+"""
+language = "C"
+style = "Tag"
+no_includes = true
+cpp_compat = true
+
+[enum]
+prefix_with_name = true

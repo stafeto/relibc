@@ -317,6 +317,13 @@ fn query(name: &str, q_type: u16) -> Result<Vec<DnsAnswer>, Errno> {
                             {
                                 return Ok(full);
                             }
+                            // An empty truncated answer (a server that limits the rate of its
+                            // answers sends it) with no TCP answer is a failure of this server,
+                            // as in musl: the next one is asked and the lookup ends in EAI_AGAIN.
+                            if records.is_empty() {
+                                failed = true;
+                                break;
+                            }
                         }
                         return Ok(records);
                     }

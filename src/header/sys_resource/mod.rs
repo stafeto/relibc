@@ -266,3 +266,25 @@ pub unsafe extern "C" fn getrusage(who: c_int, r_usage: *mut rusage) -> c_int {
         .map(|()| 0)
         .or_minus_one_errno()
 }
+
+/// Non-POSIX (Linux), see <https://www.man7.org/linux/man-pages/man2/prlimit.2.html>. The
+/// limits of the calling process only: `pid` 0 or its own; another process fails with `ESRCH`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn prlimit(
+    pid: crate::platform::types::pid_t,
+    resource: c_int,
+    new_limit: *const rlimit,
+    old_limit: *mut rlimit,
+) -> c_int {
+    if pid != 0 && pid != Sys::getpid() {
+        crate::platform::ERRNO.set(crate::header::errno::ESRCH);
+        return -1;
+    }
+    if !old_limit.is_null() && unsafe { getrlimit(resource, old_limit) } != 0 {
+        return -1;
+    }
+    if !new_limit.is_null() {
+        return unsafe { setrlimit(resource, new_limit) };
+    }
+    0
+}

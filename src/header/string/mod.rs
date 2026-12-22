@@ -737,3 +737,10 @@ pub unsafe extern "C" fn strxfrm(s1: *mut c_char, s2: *const c_char, n: size_t) 
 pub unsafe extern "C" fn __xpg_strerror_r(errnum: c_int, buf: *mut c_char, buflen: size_t) -> c_int {
     unsafe { strerror_r(errnum, buf, buflen) }
 }
+
+/// Non-POSIX (GNU), see <https://www.man7.org/linux/man-pages/man3/mempcpy.3.html>.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mempcpy(dest: *mut c_void, src: *const c_void, n: size_t) -> *mut c_void {
+    unsafe { memcpy(dest, src, n) };
+    unsafe { dest.cast::<u8>().add(n).cast() }
+}

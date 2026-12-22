@@ -9,6 +9,9 @@
 sys_includes = ["fcntl.h"]
 include_guard = "_RELIBC_SYS_MMAN_H"
 after_includes = """
+#define MFD_CLOEXEC 0x0001U // unsigned, as in musl 1.2.5
+#define MFD_ALLOW_SEALING 0x0002U
+#define MFD_HUGETLB 0x0004U
 #include <bits/size-t.h> // for size_t from sys/types.h
 
 #define MAP_FAILED ((void *) -1)

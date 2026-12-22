@@ -58,21 +58,19 @@ pub unsafe extern "C" fn localeconv() -> *mut lconv {
 pub(crate) fn ctype_is_utf8() -> bool {
     // SAFETY: the locale pointers are never freed while in use by this thread; the global one
     // is set once and never null again.
-    let name = unsafe {
+    unsafe {
         let own = THREAD_LOCALE;
         if !own.is_null() {
-            (*own).name.to_bytes().to_vec()
+            (*own).utf8
         } else if !GLOBAL_LOCALE.is_null() {
             match (*GLOBAL_LOCALE).get_name(LC_CTYPE) {
-                Some(name) => name.to_bytes().to_vec(),
-                None => return false,
+                Some(name) => !matches!(name.to_bytes(), b"C" | b"POSIX"),
+                None => false,
             }
         } else {
-            return false;
+            false
         }
-    };
-    // musl: every locale but "C" and "POSIX" has the UTF-8 encoding.
-    name != b"C" && name != b"POSIX"
+    }
 }
 
 fn is_posix_locale_name(name: &str) -> bool {
@@ -186,6 +184,19 @@ pub unsafe extern "C" fn newlocale(mask: c_int, locale: *const c_char, base: loc
             // TODO: other categories?
         }
     }
+    // The encoding is that of LC_CTYPE: the new name when the mask has it, otherwise that of
+    // the base (the locale C when there is none).
+    if (mask & LC_CTYPE_MASK) == 0
+        && let Ok(new_locale) = new_locale.as_mut()
+    {
+        new_locale.utf8 = if base == LC_GLOBAL_LOCALE {
+            unsafe { GLOBAL_LOCALE.as_ref() }
+                .and_then(|g| g.get_name(LC_CTYPE))
+                .is_some_and(|n| !matches!(n.to_bytes(), b"C" | b"POSIX"))
+        } else {
+            unsafe { base.cast_const().cast::<LocaleData>().as_ref() }.is_some_and(|b| b.utf8)
+        };
+    }
     new_locale.or_errno_null_mut().cast()
 }
 
@@ -204,7 +215,15 @@ pub unsafe extern "C" fn duplocale(loc: locale_t) -> locale_t {
         // TODO: errno?
         loc
     } else if loc == LC_GLOBAL_LOCALE {
-        Box::into_raw(LocaleData::posix()) as locale_t
+        // A copy of the global locale: its data and the encoding of its LC_CTYPE.
+        let copy = unsafe { GLOBAL_LOCALE.as_ref() }.map_or_else(LocaleData::posix, |g| {
+            let mut data = Box::new(g.data.clone());
+            data.utf8 = g
+                .get_name(LC_CTYPE)
+                .is_some_and(|n| !matches!(n.to_bytes(), b"C" | b"POSIX"));
+            data
+        });
+        Box::into_raw(copy) as locale_t
     } else {
         // borrowing here
         let loc = loc.cast_const().cast::<LocaleData>();

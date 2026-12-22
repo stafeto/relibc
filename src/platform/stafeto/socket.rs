@@ -140,8 +140,10 @@ impl PalSocket for Sys {
             msg_namelen: namelen,
             msg_iov: &raw mut iov,
             msg_iovlen: 1,
+            __pad1: 0,
             msg_control: ptr::null_mut(),
             msg_controllen: 0,
+            __pad2: 0,
             msg_flags: 0,
         };
         let count = ret(unsafe { stafeto_recvmsg(socket, &raw mut message, flags) })?;
@@ -170,8 +172,10 @@ impl PalSocket for Sys {
             msg_namelen: namelen,
             msg_iov: &raw mut iov,
             msg_iovlen: 1,
+            __pad1: 0,
             msg_control: ptr::null_mut(),
             msg_controllen: 0,
+            __pad2: 0,
             msg_flags: 0,
         };
         Ok(ret(unsafe { stafeto_sendmsg(socket, &raw const message, flags) })? as usize)

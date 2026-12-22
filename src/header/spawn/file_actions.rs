@@ -295,3 +295,18 @@ pub unsafe extern "C" fn posix_spawn_file_actions_addchdir_np(
     file_actions.add_action(Action::Chdir(copy));
     0
 }
+
+/// glibc and musl's name of `posix_spawn_file_actions_addfchdir`.
+///
+/// # Safety
+/// `file_actions` must be initialised.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn posix_spawn_file_actions_addfchdir_np(
+    file_actions: *mut posix_spawn_file_actions_t,
+    fildes: c_int,
+) -> c_int {
+    if file_actions.is_null() {
+        return crate::header::errno::EINVAL;
+    }
+    unsafe { posix_spawn_file_actions_addfchdir(file_actions, fildes) }
+}

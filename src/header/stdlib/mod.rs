@@ -1979,3 +1979,22 @@ pub unsafe extern "C" fn wctomb(s: *mut c_char, wc: wchar_t) -> c_int {
 
     result as c_int
 }
+
+/// Non-POSIX (glibc and musl), see <https://www.man7.org/linux/man-pages/man3/clearenv.3.html>.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn clearenv() -> c_int {
+    {
+        let our_environ = unsafe { &mut *platform::OUR_ENVIRON.as_mut_ptr() };
+        our_environ.clear();
+        our_environ.push(core::ptr::null_mut());
+    }
+    unsafe { platform::environ = platform::OUR_ENVIRON.unsafe_mut().as_mut_ptr() };
+    0
+}
+
+/// Non-POSIX (BSD, glibc and musl). The system keeps no load averages: returns -1, as when
+/// the source is unreadable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn getloadavg(_loadavg: *mut c_double, _nelem: c_int) -> c_int {
+    -1
+}

@@ -155,6 +155,10 @@ pub mod string;
 pub mod strings;
 // TODO: stropts.h (deprecated)
 pub mod sys_auxv;
+pub mod resolv;
+pub mod sys_prctl;
+pub mod sys_inotify;
+pub mod sys_xattr;
 pub mod sys_epoll;
 pub mod sys_eventfd;
 pub mod sys_file;

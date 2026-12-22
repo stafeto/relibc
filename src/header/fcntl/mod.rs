@@ -251,3 +251,20 @@ pub unsafe extern "C" fn posix_fadvise(
     }
     0
 }
+
+/// Non-POSIX (Linux), see <https://www.man7.org/linux/man-pages/man2/fallocate.2.html>. Mode 0
+/// is `posix_fallocate`; the other modes fail with `EOPNOTSUPP`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fallocate(fd: c_int, mode: c_int, offset: off_t, len: off_t) -> c_int {
+    if mode != 0 {
+        crate::platform::ERRNO.set(crate::header::errno::EOPNOTSUPP);
+        return -1;
+    }
+    match unsafe { posix_fallocate(fd, offset, len) } {
+        0 => 0,
+        error => {
+            crate::platform::ERRNO.set(error);
+            -1
+        }
+    }
+}

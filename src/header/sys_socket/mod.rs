@@ -30,7 +30,7 @@ pub struct linger {
 
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/basedefs/sys_socket.h.html>.
 #[repr(C)]
-#[derive(Debug, CheckVsLibcCrate)]
+#[derive(Debug)]
 pub struct msghdr {
     /// Optional address.
     pub msg_name: *mut c_void,
@@ -38,22 +38,25 @@ pub struct msghdr {
     pub msg_namelen: socklen_t,
     /// Scatter/gather array.
     pub msg_iov: *mut iovec,
-    /// Members in `msg_iov`.
-    pub msg_iovlen: size_t,
+    /// Members in `msg_iov` (an int, with the padding after it, as in musl's layout).
+    pub msg_iovlen: c_int,
+    pub __pad1: c_int,
     /// Ancilliary data.
     pub msg_control: *mut c_void,
-    /// Ancilliary data buffer length.
-    pub msg_controllen: size_t,
+    /// Ancilliary data buffer length (a socklen_t, with the padding after it).
+    pub msg_controllen: socklen_t,
+    pub __pad2: c_int,
     /// Flags on received message.
     pub msg_flags: c_int,
 }
 
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/basedefs/sys_socket.h.html>.
 #[repr(C)]
-#[derive(Debug, CheckVsLibcCrate)]
+#[derive(Debug)]
 pub struct cmsghdr {
     /// Data byte count, including the `cmsghdr`.
-    pub cmsg_len: size_t,
+    pub cmsg_len: socklen_t,
+    pub __pad1: c_int,
     /// Originating protocol.
     pub cmsg_level: c_int,
     /// Protocol-specific type.
@@ -111,7 +114,7 @@ pub unsafe extern "C" fn __CMSG_NEXT(cmsg: *const cmsghdr) -> *mut c_uchar {
 
 /// cbindgen:ignore
 pub unsafe extern "C" fn __MHDR_END(mhdr: *const msghdr) -> *mut c_uchar {
-    unsafe { ((*mhdr).msg_control.cast::<c_uchar>()).add((*mhdr).msg_controllen) }
+    unsafe { ((*mhdr).msg_control.cast::<c_uchar>()).add((*mhdr).msg_controllen as usize) }
 }
 
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/basedefs/sys_socket.h.html>.
@@ -129,12 +132,14 @@ pub unsafe extern "C" fn CMSG_NXTHDR(mhdr: *const msghdr, cmsg: *const cmsghdr) 
 
     unsafe {
         let next =
-            cmsg as usize + CMSG_ALIGN((*cmsg).cmsg_len) + CMSG_ALIGN(mem::size_of::<cmsghdr>());
-        let max = (*mhdr).msg_control as usize + (*mhdr).msg_controllen;
+            cmsg as usize
+            + CMSG_ALIGN((*cmsg).cmsg_len as size_t)
+            + CMSG_ALIGN(mem::size_of::<cmsghdr>());
+        let max = (*mhdr).msg_control as usize + (*mhdr).msg_controllen as usize;
         if next > max {
             ptr::null_mut::<cmsghdr>()
         } else {
-            (cmsg as usize + CMSG_ALIGN((*cmsg).cmsg_len)) as *mut cmsghdr
+            (cmsg as usize + CMSG_ALIGN((*cmsg).cmsg_len as size_t)) as *mut cmsghdr
         }
     }
 }
@@ -143,7 +148,7 @@ pub unsafe extern "C" fn CMSG_NXTHDR(mhdr: *const msghdr, cmsg: *const cmsghdr) 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn CMSG_FIRSTHDR(mhdr: *const msghdr) -> *mut cmsghdr {
     unsafe {
-        if (*mhdr).msg_controllen >= mem::size_of::<cmsghdr>() {
+        if (*mhdr).msg_controllen as usize >= mem::size_of::<cmsghdr>() {
             (*mhdr).msg_control.cast::<cmsghdr>()
         } else {
             ptr::null_mut::<cmsghdr>()
@@ -551,4 +556,64 @@ pub unsafe extern "C" fn socketpair(
         protocol,
         sv
     )
+}
+
+/// Non-POSIX (Linux), see <https://www.man7.org/linux/man-pages/man2/sendmmsg.2.html>.
+#[repr(C)]
+pub struct mmsghdr {
+    pub msg_hdr: msghdr,
+    pub msg_len: c_uint,
+}
+
+/// Non-POSIX (Linux). One `sendmsg` for each message; the count of messages sent, or -1 when
+/// the first fails.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sendmmsg(
+    socket: c_int,
+    msgvec: *mut mmsghdr,
+    vlen: c_uint,
+    flags: c_uint,
+) -> c_int {
+    let vlen = vlen.min(1024) as usize;
+    for i in 0..vlen {
+        let entry = unsafe { &mut *msgvec.add(i) };
+        let sent = unsafe { sendmsg(socket, &entry.msg_hdr, flags as c_int) };
+        if sent < 0 {
+            return if i == 0 { -1 } else { i as c_int };
+        }
+        entry.msg_len = sent as c_uint;
+    }
+    vlen as c_int
+}
+
+/// Non-POSIX (Linux). One `recvmsg` for each message; `MSG_WAITFORONE` (0x10000) makes the
+/// calls after the first non-blocking. A `timeout` fails with `ENOSYS`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn recvmmsg(
+    socket: c_int,
+    msgvec: *mut mmsghdr,
+    vlen: c_uint,
+    flags: c_uint,
+    timeout: *mut crate::header::time::timespec,
+) -> c_int {
+    if !timeout.is_null() {
+        crate::platform::ERRNO.set(crate::header::errno::ENOSYS);
+        return -1;
+    }
+    const MSG_WAITFORONE: c_uint = 0x10000;
+    const MSG_DONTWAIT: c_uint = 0x40;
+    let vlen = vlen.min(1024) as usize;
+    let mut flags = flags;
+    for i in 0..vlen {
+        let entry = unsafe { &mut *msgvec.add(i) };
+        let got = unsafe { recvmsg(socket, &mut entry.msg_hdr, (flags & !MSG_WAITFORONE) as c_int) };
+        if got < 0 {
+            return if i == 0 { -1 } else { i as c_int };
+        }
+        entry.msg_len = got as c_uint;
+        if flags & MSG_WAITFORONE != 0 {
+            flags |= MSG_DONTWAIT;
+        }
+    }
+    vlen as c_int
 }

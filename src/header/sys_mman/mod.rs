@@ -50,10 +50,13 @@ pub const POSIX_TYPED_MEM_MAP_ALLOCATABLE: c_int = 0x04;
 /// `memfd_create` flags (Linux's values).
 ///
 /// Set `FD_CLOEXEC` on the new descriptor.
+/// cbindgen:ignore
 pub const MFD_CLOEXEC: c_uint = 0x0001;
 /// Allow seals to be put on the file with `fcntl` `F_ADD_SEALS`.
+/// cbindgen:ignore
 pub const MFD_ALLOW_SEALING: c_uint = 0x0002;
 /// Huge pages; the stafeto platform refuses it with `EINVAL`.
+/// cbindgen:ignore
 pub const MFD_HUGETLB: c_uint = 0x0004;
 /// The file cannot be made executable, and `F_SEAL_EXEC` is set (implies `MFD_ALLOW_SEALING`).
 pub const MFD_NOEXEC_SEAL: c_uint = 0x0008;

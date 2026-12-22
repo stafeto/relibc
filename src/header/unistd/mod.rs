@@ -1730,3 +1730,26 @@ pub unsafe extern "C" fn copy_file_range(
     platform::ERRNO.set(crate::header::errno::ENOSYS);
     -1
 }
+
+/// Non-POSIX (GNU), see <https://www.man7.org/linux/man-pages/man3/exec.3.html>: `execvp` with
+/// the environment `envp`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn execvpe(
+    file: *const c_char,
+    argv: *const *mut c_char,
+    envp: *const *mut c_char,
+) -> c_int {
+    let saved = unsafe { platform::environ };
+    unsafe { platform::environ = envp.cast_mut() };
+    let status = unsafe { execvp(file, argv) };
+    let error = platform::ERRNO.get();
+    unsafe { platform::environ = saved };
+    platform::ERRNO.set(error);
+    status
+}
+
+/// Non-POSIX (Linux), see <https://www.man7.org/linux/man-pages/man2/gettid.2.html>.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gettid() -> pid_t {
+    Sys::gettid()
+}

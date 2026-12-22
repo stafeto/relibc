@@ -101,3 +101,20 @@ pub unsafe extern "C" fn waitid(
 pub unsafe extern "C" fn waitpid(pid: pid_t, stat_loc: *mut c_int, options: c_int) -> pid_t {
     Sys::waitpid(pid, unsafe { Out::nullable(stat_loc) }, options).or_minus_one_errno()
 }
+
+/// Non-POSIX (BSD), see <https://www.man7.org/linux/man-pages/man2/wait4.2.html>. The system
+/// does not report the resources of a child through this call: a non-null `rusage` fails with
+/// `ENOSYS` (use `getrusage` with `RUSAGE_CHILDREN`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wait4(
+    pid: pid_t,
+    stat_loc: *mut c_int,
+    options: c_int,
+    rusage: *mut crate::header::sys_resource::rusage,
+) -> pid_t {
+    if !rusage.is_null() {
+        crate::platform::ERRNO.set(crate::header::errno::ENOSYS);
+        return -1;
+    }
+    unsafe { waitpid(pid, stat_loc, options) }
+}

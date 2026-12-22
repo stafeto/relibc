@@ -3,6 +3,7 @@
 # There are no spec quotations relating to includes
 include_guard = "_RELIBC_LIMITS_H"
 after_includes = """
+#define UINT_MAX 0xffffffffU // the type of musl 1.2.5 (unsigned int)
 #include <bits/limits/ptdi.h> // for PTHREAD_DESTRUCTOR_ITERATIONS
 #define NGROUPS_MAX 32 // musl 1.2.5; NGROUPS_MAX in mod.rs is the same
 #define PATH_MAX 4096 // musl 1.2.5; PATH_MAX in mod.rs is the same

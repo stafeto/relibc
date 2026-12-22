@@ -122,20 +122,28 @@ pub const IP_ADD_MEMBERSHIP: c_int = 35;
 pub const IP_DROP_MEMBERSHIP: c_int = 36;
 
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/basedefs/netinet_in.h.html>.
+/// cbindgen:ignore
 pub const INADDR_ANY: u32 = 0; // Can't use in_addr_t alias because cbindgen :(
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/basedefs/netinet_in.h.html>.
+/// cbindgen:ignore
 pub const INADDR_BROADCAST: u32 = 0xFFFF_FFFF; // Can't use core::u32::MAX because cbindgen :(
 /// Non-POSIX.
+/// cbindgen:ignore
 pub const INADDR_NONE: u32 = 0xFFFF_FFFF;
 /// Non-POSIX, see <https://www.man7.org/linux/man-pages/man7/ip.7.html>.
+/// cbindgen:ignore
 pub const INADDR_LOOPBACK: u32 = 0x7F00_0001;
 /// Non-POSIX.
+/// cbindgen:ignore
 pub const INADDR_UNSPEC_GROUP: u32 = 0xE000_0000;
 /// Non-POSIX.
+/// cbindgen:ignore
 pub const INADDR_ALLHOSTS_GROUP: u32 = 0xE000_0001;
 /// Non-POSIX.
+/// cbindgen:ignore
 pub const INADDR_ALLRTRS_GROUP: u32 = 0xE000_0002;
 /// Non-POSIX.
+/// cbindgen:ignore
 pub const INADDR_MAX_LOCAL_GROUP: u32 = 0xE000_00FF;
 
 /// Non-POSIX, see <https://www.man7.org/linux/man-pages/man7/ip.7.html>.
