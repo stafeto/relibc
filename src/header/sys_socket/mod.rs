@@ -588,6 +588,7 @@ pub unsafe extern "C" fn sendmmsg(
 
 /// Non-POSIX (Linux). One `recvmsg` for each message; `MSG_WAITFORONE` (0x10000) makes the
 /// calls after the first non-blocking. A `timeout` fails with `ENOSYS`.
+/// cbindgen:ignore
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn recvmmsg(
     socket: c_int,
