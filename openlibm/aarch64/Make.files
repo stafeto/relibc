@@ -1,1 +1,1 @@
-$(CUR_SRCS) = fenv.c
+$(CUR_SRCS) = fenv.c s_fma.c s_fmaf.c
