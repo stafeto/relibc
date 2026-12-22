@@ -105,6 +105,7 @@ pub unsafe extern "C" fn waitpid(pid: pid_t, stat_loc: *mut c_int, options: c_in
 /// Non-POSIX (BSD), see <https://www.man7.org/linux/man-pages/man2/wait4.2.html>. The system
 /// does not report the resources of a child through this call: a non-null `rusage` fails with
 /// `ENOSYS` (use `getrusage` with `RUSAGE_CHILDREN`).
+/// cbindgen:ignore
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn wait4(
     pid: pid_t,

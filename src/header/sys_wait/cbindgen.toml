@@ -29,6 +29,7 @@ after_includes = """
 
 struct rusage;
 int wait3(int *status, int options, struct rusage *rusage);
+int wait4(pid_t pid, int *status, int options, struct rusage *rusage);
 """
 language = "C"
 style = "Tag"
