@@ -288,7 +288,7 @@ fn secure_mode() -> bool {
 /// of the form `<something>.UTF-8` or `.utf8` with no file takes the data of
 /// C.UTF-8 under its own name: the user's variable names a locale this
 /// system lacks, and the program goes on with the one encoding it has.
-fn locale_for_name(name: &str, _from_environment: bool) -> Result<Box<LocaleData>, Errno> {
+fn locale_for_name(name: &str, from_environment: bool) -> Result<Box<LocaleData>, Errno> {
     if is_posix_locale_name(name) {
         let mut data = LocaleData::posix();
         if !name.is_empty() {
@@ -298,10 +298,14 @@ fn locale_for_name(name: &str, _from_environment: bool) -> Result<Box<LocaleData
         return Ok(data);
     }
     match load_locale_file(name) {
-        // As in musl: a name with no definition file is kept under its own name with the data
-        // of C.UTF-8 (the one encoding is UTF-8), so that a program that sets `LANG=en_US` or
-        // `ru_RU.KOI8-R` goes on. A name with a slash or a dot first is refused.
-        Err(Errno(errno::ENOENT)) if !name.contains('/') && !name.starts_with('.') => {
+        // A name of the environment with no definition file is kept under its own name with
+        // the data of C.UTF-8 (the one encoding is UTF-8), so that a program started with
+        // `LANG=en_US` goes on, as in musl. A name the program gives itself with no data is
+        // ENOENT (newlocale) and NULL (setlocale), as POSIX asks: libc++'s `std::locale(name)`
+        // throws on it. A name with a slash or a dot first is refused.
+        Err(Errno(errno::ENOENT))
+            if from_environment && !name.contains('/') && !name.starts_with('.') =>
+        {
             let mut data = LocaleData::posix();
             data.name = CString::from_str(name).map_err(|_| Errno(errno::EINVAL))?;
             data.utf8 = true;
