@@ -9,10 +9,13 @@ use crate::{
 
 use crate::header::{
     bits_arpainet::htons,
-    errno::{EAGAIN, EBADMSG, EINTR, EINVAL, EIO, ENOSYS, ETIMEDOUT},
-    netinet_in::{IPPROTO_UDP, in_addr, sockaddr_in},
-    poll::{POLLIN, pollfd},
-    sys_socket::constants::{AF_INET, SOCK_CLOEXEC, SOCK_DGRAM},
+    errno::{EAGAIN, EBADMSG, EINPROGRESS, EINTR, EINVAL, EIO, ENOSYS, ETIMEDOUT},
+    netinet_in::{IPPROTO_TCP, IPPROTO_UDP, in_addr, sockaddr_in},
+    poll::{POLLIN, POLLOUT, pollfd},
+    sys_socket::constants::{
+        AF_INET, MSG_NOSIGNAL, SO_ERROR, SOCK_CLOEXEC, SOCK_DGRAM, SOCK_NONBLOCK, SOCK_STREAM,
+        SOL_SOCKET,
+    },
     time::{self, timespec},
 };
 
@@ -70,6 +73,94 @@ fn socket_address(server: u32) -> [u8; size_of::<sockaddr_in>()] {
         ..Default::default()
     };
     dest
+}
+
+impl Socket {
+    fn wait(&self, events: i16, deadline: i64) -> Result<(), Errno> {
+        loop {
+            let left = deadline - monotonic_ms();
+            if left <= 0 {
+                return Err(Errno(ETIMEDOUT));
+            }
+            let mut entry = pollfd {
+                fd: self.0,
+                events,
+                revents: 0,
+            };
+            // SAFETY: `entry` is one valid poll descriptor.
+            let ready = unsafe { crate::header::poll::poll(&mut entry, 1, left as i32) };
+            if ready > 0 {
+                return Ok(());
+            }
+            if ready == 0 {
+                return Err(Errno(ETIMEDOUT));
+            }
+            let error = crate::platform::ERRNO.get();
+            if error != EINTR {
+                return Err(Errno(error));
+            }
+        }
+    }
+
+    fn receive(&self, mut bytes: &mut [u8], deadline: i64) -> Result<(), Errno> {
+        while !bytes.is_empty() {
+            self.wait(POLLIN, deadline)?;
+            match Sys::recvfrom(self.0, Out::from_mut(&mut *bytes), 0, None) {
+                Ok((0, _)) => return Err(Errno(EBADMSG)),
+                Ok((count, _)) => bytes = &mut bytes[count..],
+                Err(Errno(EAGAIN | EINTR)) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+}
+
+/// One DNS frame in each direction, with a single deadline for connection,
+/// writes and reads. The reply's two-byte length bounds the allocation.
+fn tcp_reply(server: u32, packet: &[u8], deadline: i64) -> Result<Vec<u8>, Errno> {
+    let sock = Socket(Sys::socket(
+        AF_INET,
+        SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC,
+        i32::from(IPPROTO_TCP),
+    )?);
+    match Sys::connect(sock.0, &socket_address(server)) {
+        Ok(_) => {}
+        Err(Errno(EINPROGRESS | EINTR)) => {
+            sock.wait(POLLOUT, deadline)?;
+            let mut error = [0; 4];
+            if Sys::getsockopt(sock.0, SOL_SOCKET, SO_ERROR, &mut error)? != 4 {
+                return Err(Errno(EIO));
+            }
+            if i32::from_ne_bytes(error) != 0 {
+                return Err(Errno(i32::from_ne_bytes(error)));
+            }
+        }
+        Err(e) => return Err(e),
+    }
+    let length = u16::try_from(packet.len()).map_err(|_| Errno(EINVAL))?;
+    let mut frame = Vec::with_capacity(packet.len() + 2);
+    frame.extend_from_slice(&length.to_be_bytes());
+    frame.extend_from_slice(packet);
+    let mut remaining = frame.as_slice();
+    while !remaining.is_empty() {
+        sock.wait(POLLOUT, deadline)?;
+        match Sys::sendto(sock.0, remaining, MSG_NOSIGNAL, None) {
+            Ok(0) => return Err(Errno(EIO)),
+            Ok(count) => remaining = &remaining[count..],
+            Err(Errno(EAGAIN | EINTR)) => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let mut size = [0; 2];
+    sock.receive(&mut size, deadline)?;
+    let size = usize::from(u16::from_be_bytes(size));
+    if size < 12 {
+        return Err(Errno(EBADMSG));
+    }
+    frame.resize(size, 0);
+    sock.receive(&mut frame, deadline)?;
+    Ok(frame)
 }
 
 /// What one received datagram means for the question.
@@ -208,7 +299,22 @@ fn query(name: &str, q_type: u16) -> Result<Vec<DnsAnswer>, Errno> {
                 };
                 match judge(&buffer[..count], &from, &servers, id, name, q_type)? {
                     Verdict::Discard => {}
-                    Verdict::Answer(records) => return Ok(records),
+                    Verdict::Answer(records) => {
+                        if buffer[2] & 0x02 != 0 {
+                            // A delayed UDP answer can belong to an earlier
+                            // server. Retry at the validated sender's address.
+                            let sender: &sockaddr_in = plain::from_bytes(&from).unwrap();
+                            let peer = sender.sin_addr.s_addr;
+                            if let Ok(reply) = tcp_reply(peer, &packet, deadline)
+                                && reply[2] & 0x02 == 0
+                                && let Ok(Verdict::Answer(full)) =
+                                    judge(&reply, &from, &[peer], id, name, q_type)
+                            {
+                                return Ok(full);
+                            }
+                        }
+                        return Ok(records);
+                    }
                     Verdict::Next => {
                         failed = true;
                         break;
@@ -440,7 +546,10 @@ mod tests {
     fn a_label_past_the_end_of_the_data_gives_the_empty_name() {
         // Found by fuzzing: the length byte 6 of the second label points past
         // the data, and the dot went to a byte the output does not have.
-        assert_eq!(parse_revdns_answer(&[3, b'd', b'n', b's', 6, 0, 0, b'r']), [0]);
+        assert_eq!(
+            parse_revdns_answer(&[3, b'd', b'n', b's', 6, 0, 0, b'r']),
+            [0]
+        );
         // No terminating zero label.
         assert_eq!(parse_revdns_answer(&[3, b'd', b'n', b's']), [0]);
         assert_eq!(parse_revdns_answer(&[9, b'a']), [0]);
