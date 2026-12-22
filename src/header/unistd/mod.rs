@@ -1688,6 +1688,7 @@ pub extern "C" fn gethostid() -> c_long {
 
 /// Non-POSIX (Linux). stafeto has no kernel copy: the call fails with ENOSYS, and Rust's std
 /// (the libc crate links the name) falls back to reading and writing.
+/// cbindgen:ignore
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sendfile(
     _out_fd: c_int,
@@ -1700,6 +1701,7 @@ pub unsafe extern "C" fn sendfile(
 }
 
 /// Non-POSIX (Linux). Fails with ENOSYS (see `sendfile`).
+/// cbindgen:ignore
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn splice(
     _fd_in: c_int,
@@ -1715,6 +1717,7 @@ pub unsafe extern "C" fn splice(
 
 /// Non-POSIX (Linux). Fails with ENOSYS (see `sendfile`): `std::fs::copy` then copies by
 /// reading and writing.
+/// cbindgen:ignore
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn copy_file_range(
     _fd_in: c_int,
