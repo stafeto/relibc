@@ -196,7 +196,12 @@ fn judge(
     if u16::from_be_bytes([reply[4], reply[5]]) != 1 {
         return Ok(Verdict::Discard);
     }
-    let response = Dns::parse(reply).map_err(|_| Errno(EBADMSG))?;
+    let response = if reply[2] & 0x02 != 0 {
+        Dns::parse_reply(reply, true)
+    } else {
+        Dns::parse(reply)
+    }
+    .map_err(|_| Errno(EBADMSG))?;
     let asked = response.queries.first();
     let same = asked.is_some_and(|question| {
         question.name.eq_ignore_ascii_case(name)
