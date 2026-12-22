@@ -233,9 +233,9 @@ static mut NET_STAYOPEN: c_int = 0;
 pub static H_ERRNO: Cell<c_int> = Cell::new(0);
 const H_UNSET: c_int = 0;
 pub const HOST_NOT_FOUND: c_int = 1;
-pub const NO_DATA: c_int = 2;
+pub const NO_DATA: c_int = 4;
 pub const NO_RECOVERY: c_int = 3;
-pub const TRY_AGAIN: c_int = 4;
+pub const TRY_AGAIN: c_int = 2;
 
 // Expected length of addresses
 const SOCKLEN_AF_INET4: socklen_t = 4;

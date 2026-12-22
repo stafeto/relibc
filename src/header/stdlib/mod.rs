@@ -58,9 +58,9 @@ pub const MB_CUR_MAX: c_int = 4;
 /// Maximum number of bytes in a multibyte character for the current locale
 /// (what musl's `MB_CUR_MAX` expands to): 1 in the locale "C", 4 in a UTF-8 one.
 #[unsafe(no_mangle)]
-pub extern "C" fn __ctype_get_mb_cur_max() -> c_int {
+pub extern "C" fn __ctype_get_mb_cur_max() -> size_t {
     if crate::header::locale::ctype_is_utf8() {
-        MB_CUR_MAX
+        MB_CUR_MAX as size_t
     } else {
         1
     }

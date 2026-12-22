@@ -11,7 +11,7 @@ use core::{ptr, slice};
 use posix_regex::{PosixRegex, PosixRegexBuilder, compile::Error as CompileError, tree::Tree};
 
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/basedefs/regex.h.html>.
-pub type regoff_t = size_t;
+pub type regoff_t = c_int;
 
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/basedefs/regex.h.html>.
 #[repr(C)]
@@ -128,11 +128,11 @@ pub unsafe extern "C" fn regexec(
     let mut begin = 0;
     let len = if eflags & REG_STARTEND == REG_STARTEND && !pmatch.is_null() {
         let (so, eo) = unsafe { ((*pmatch).rm_so, (*pmatch).rm_eo) };
-        if so > eo {
+        if so < 0 || so > eo {
             return REG_NOMATCH;
         }
-        begin = so;
-        eo
+        begin = so as usize;
+        eo as usize
     } else {
         unsafe { strlen(input) }
     };
@@ -154,8 +154,8 @@ pub unsafe extern "C" fn regexec(
             let (start, end) = first.get(i).and_then(|&range| range).unwrap_or((!0, !0));
             unsafe {
                 *pmatch.add(i) = regmatch_t {
-                    rm_so: start,
-                    rm_eo: end,
+                    rm_so: start as regoff_t,
+                    rm_eo: end as regoff_t,
                 }
             };
         }

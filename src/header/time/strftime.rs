@@ -72,7 +72,7 @@ fn number(val: i64, width: usize, pad: u8) -> String {
 
 fn name(item: nl_item, index: i32, count: i32) -> String {
     if (0..count).contains(&index) {
-        String::from(unsafe { langinfo_to_str(item + index as usize) })
+        String::from(unsafe { langinfo_to_str(item + index) })
     } else {
         String::from("?")
     }

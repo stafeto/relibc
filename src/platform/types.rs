@@ -77,7 +77,7 @@ pub type wchar_t = i32;
 pub type wint_t = u32;
 
 /// The `regoff_t` type provided in [`regex.h`](crate::header::regex).
-pub type regoff_t = size_t;
+pub type regoff_t = c_int;
 /// The `off_t` type provided in [`sys/types.h`](crate::header::sys_types).
 pub type off_t = c_longlong;
 /// The `mode_t` type provided in [`sys/types.h`](crate::header::sys_types).

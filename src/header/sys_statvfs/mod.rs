@@ -31,8 +31,9 @@ pub struct statvfs {
     pub f_fsid: c_ulong,
     pub f_flag: c_ulong,
     pub f_namemax: c_ulong,
-    /// The room of musl 1.2.5 (112 bytes in all).
-    pub __reserved: [c_int; 6],
+    /// musl's `f_type` and the room after it (112 bytes in all).
+    pub f_type: c_int,
+    pub __reserved: [c_int; 5],
 }
 
 #[cfg(target_pointer_width = "64")]

@@ -21,7 +21,7 @@ trailer = """
 #define PRIdLEAST32 "d"
 
 #define PRIdFAST8  "hhd"
-#define PRIdFAST16 "hd"
+#define PRIdFAST16 "d"
 #define PRIdFAST32 "d"
 
 #define PRIi8  "hhi"
@@ -33,7 +33,7 @@ trailer = """
 #define PRIiLEAST32 "i"
 
 #define PRIiFAST8  "hhi"
-#define PRIiFAST16 "hi"
+#define PRIiFAST16 "i"
 #define PRIiFAST32 "i"
 
 #define PRIo8  "hho"
@@ -45,7 +45,7 @@ trailer = """
 #define PRIoLEAST32 "o"
 
 #define PRIoFAST8  "hho"
-#define PRIoFAST16 "ho"
+#define PRIoFAST16 "o"
 #define PRIoFAST32 "o"
 
 #define PRIu8  "hhu"
@@ -57,7 +57,7 @@ trailer = """
 #define PRIuLEAST32 "u"
 
 #define PRIuFAST8  "hhu"
-#define PRIuFAST16 "hu"
+#define PRIuFAST16 "u"
 #define PRIuFAST32 "u"
 
 #define PRIx8  "hhx"
@@ -69,7 +69,7 @@ trailer = """
 #define PRIxLEAST32 "x"
 
 #define PRIxFAST8  "hhx"
-#define PRIxFAST16 "hx"
+#define PRIxFAST16 "x"
 #define PRIxFAST32 "x"
 
 #define PRIX8  "hhX"
@@ -81,7 +81,7 @@ trailer = """
 #define PRIXLEAST32 "X"
 
 #define PRIXFAST8  "hhX"
-#define PRIXFAST16 "hX"
+#define PRIXFAST16 "X"
 #define PRIXFAST32 "X"
 
 #ifdef __LP64__

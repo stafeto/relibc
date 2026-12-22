@@ -303,17 +303,12 @@ pub unsafe extern "C" fn pthread_attr_setdetachstate(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pthread_attr_setguardsize(
     attr: *mut pthread_attr_t,
-    guardsize: c_int,
+    guardsize: size_t,
 ) -> c_int {
-    if guardsize < 0 {
-        crate::header::errno::EINVAL
-    } else {
-        unsafe {
-            (*attr.cast::<RlctAttr>()).guardsize =
-                usize::try_from(guardsize).expect("already checked for negative values");
-        }
-        0
+    unsafe {
+        (*attr.cast::<RlctAttr>()).guardsize = guardsize;
     }
+    0
 }
 
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/pthread_attr_setinheritsched.html>.

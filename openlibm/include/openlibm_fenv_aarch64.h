@@ -35,9 +35,12 @@
 #define	__fenv_static	static
 #endif
 
-/* The high 32 bits contain fpcr, low 32 contain fpsr. */
-typedef	uint64_t	fenv_t;
-typedef	uint64_t	fexcept_t;
+/* The types and values of musl 1.2.5 for aarch64 (series 0.10 of stafeto). */
+typedef	struct {
+	unsigned int	__fpcr;
+	unsigned int	__fpsr;
+} fenv_t;
+typedef	unsigned int	fexcept_t;
 
 /* Exception flags */
 #define	FE_INVALID	0x00000001
@@ -55,18 +58,17 @@ typedef	uint64_t	fexcept_t;
  * make FE_UPWARD and FE_DOWNWARD negative, which is not allowed.
  */
 #define	FE_TONEAREST	0x0
-#define	FE_UPWARD	0x1
-#define	FE_DOWNWARD	0x2
-#define	FE_TOWARDZERO	0x3
+#define	FE_UPWARD	0x400000
+#define	FE_DOWNWARD	0x800000
+#define	FE_TOWARDZERO	0xc00000
 #define	_ROUND_MASK	(FE_TONEAREST | FE_DOWNWARD | \
 			 FE_UPWARD | FE_TOWARDZERO)
-#define	_ROUND_SHIFT	22
 
 __BEGIN_DECLS
 
 /* Default floating-point environment */
 extern const fenv_t	__fe_dfl_env;
-#define	FE_DFL_ENV	(&__fe_dfl_env)
+#define	FE_DFL_ENV	((const fenv_t *) -1)
 
 /* We need to be able to map status flag positions to mask flag positions */
 #define _FPUSW_SHIFT	8
@@ -82,10 +84,10 @@ extern const fenv_t	__fe_dfl_env;
 __fenv_static inline int
 feclearexcept(int __excepts)
 {
-	fexcept_t __r;
+	uint64_t __r;
 
 	__mrs_fpsr(__r);
-	__r &= ~__excepts;
+	__r &= ~(uint64_t)__excepts;
 	__msr_fpsr(__r);
 	return (0);
 }
@@ -93,20 +95,20 @@ feclearexcept(int __excepts)
 __fenv_static inline int
 fegetexceptflag(fexcept_t *__flagp, int __excepts)
 {
-	fexcept_t __r;
+	uint64_t __r;
 
 	__mrs_fpsr(__r);
-	*__flagp = __r & __excepts;
+	*__flagp = (fexcept_t)(__r & __excepts);
 	return (0);
 }
 
 __fenv_static inline int
 fesetexceptflag(const fexcept_t *__flagp, int __excepts)
 {
-	fexcept_t __r;
+	uint64_t __r;
 
 	__mrs_fpsr(__r);
-	__r &= ~__excepts;
+	__r &= ~(uint64_t)__excepts;
 	__r |= *__flagp & __excepts;
 	__msr_fpsr(__r);
 	return (0);
@@ -115,7 +117,7 @@ fesetexceptflag(const fexcept_t *__flagp, int __excepts)
 __fenv_static inline int
 feraiseexcept(int __excepts)
 {
-	fexcept_t __r;
+	uint64_t __r;
 
 	__mrs_fpsr(__r);
 	__r |= __excepts;
@@ -126,31 +128,31 @@ feraiseexcept(int __excepts)
 __fenv_static inline int
 fetestexcept(int __excepts)
 {
-	fexcept_t __r;
+	uint64_t __r;
 
 	__mrs_fpsr(__r);
-	return (__r & __excepts);
+	return (int)(__r & __excepts);
 }
 
 __fenv_static inline int
 fegetround(void)
 {
-	fenv_t __r;
+	uint64_t __r;
 
 	__mrs_fpcr(__r);
-	return ((__r >> _ROUND_SHIFT) & _ROUND_MASK);
+	return (__r & _ROUND_MASK);
 }
 
 __fenv_static inline int
 fesetround(int __round)
 {
-	fenv_t __r;
+	uint64_t __r;
 
 	if (__round & ~_ROUND_MASK)
 		return (-1);
 	__mrs_fpcr(__r);
-	__r &= ~(_ROUND_MASK << _ROUND_SHIFT);
-	__r |= __round << _ROUND_SHIFT;
+	__r &= ~(uint64_t)_ROUND_MASK;
+	__r |= __round;
 	__msr_fpcr(__r);
 	return (0);
 }
@@ -163,7 +165,8 @@ fegetenv(fenv_t *__envp)
 
 	__mrs_fpcr(fpcr);
 	__mrs_fpsr(fpsr);
-	*__envp = fpsr | (fpcr << 32);
+	__envp->__fpcr = (unsigned int)fpcr;
+	__envp->__fpsr = (unsigned int)fpsr;
 
 	return (0);
 }
@@ -171,16 +174,16 @@ fegetenv(fenv_t *__envp)
 __fenv_static inline int
 feholdexcept(fenv_t *__envp)
 {
-	fenv_t __r;
+	uint64_t __r;
 
 	__mrs_fpcr(__r);
-	*__envp = __r << 32;
-	__r &= ~(_ENABLE_MASK);
+	__envp->__fpcr = (unsigned int)__r;
+	__r &= ~(uint64_t)(_ENABLE_MASK);
 	__msr_fpcr(__r);
 
 	__mrs_fpsr(__r);
-	*__envp |= (uint32_t)__r;
-	__r &= ~FE_ALL_EXCEPT;
+	__envp->__fpsr = (unsigned int)__r;
+	__r &= ~(uint64_t)FE_ALL_EXCEPT;
 	__msr_fpsr(__r);
 	return (0);
 }
@@ -188,16 +191,21 @@ feholdexcept(fenv_t *__envp)
 __fenv_static inline int
 fesetenv(const fenv_t *__envp)
 {
+	uint64_t __cr = 0, __sr = 0;
 
-	__msr_fpcr((*__envp) >> 32);
-	__msr_fpsr((fenv_t)(uint32_t)*__envp);
+	if (__envp != FE_DFL_ENV) {
+		__cr = __envp->__fpcr;
+		__sr = __envp->__fpsr;
+	}
+	__msr_fpcr(__cr);
+	__msr_fpsr(__sr);
 	return (0);
 }
 
 __fenv_static inline int
 feupdateenv(const fenv_t *__envp)
 {
-	fexcept_t __r;
+	uint64_t __r;
 
 	__mrs_fpsr(__r);
 	fesetenv(__envp);
@@ -212,7 +220,7 @@ feupdateenv(const fenv_t *__envp)
 static inline int
 feenableexcept(int __mask)
 {
-	fenv_t __old_r, __new_r;
+	uint64_t __old_r, __new_r;
 
 	__mrs_fpcr(__old_r);
 	__new_r = __old_r | ((__mask & FE_ALL_EXCEPT) << _FPUSW_SHIFT);
@@ -223,7 +231,7 @@ feenableexcept(int __mask)
 static inline int
 fedisableexcept(int __mask)
 {
-	fenv_t __old_r, __new_r;
+	uint64_t __old_r, __new_r;
 
 	__mrs_fpcr(__old_r);
 	__new_r = __old_r & ~((__mask & FE_ALL_EXCEPT) << _FPUSW_SHIFT);
@@ -234,10 +242,10 @@ fedisableexcept(int __mask)
 static inline int
 fegetexcept(void)
 {
-	fenv_t __r;
+	uint64_t __r;
 
 	__mrs_fpcr(__r);
-	return ((__r & _ENABLE_MASK) >> _FPUSW_SHIFT);
+	return (int)((__r & _ENABLE_MASK) >> _FPUSW_SHIFT);
 }
 
 #endif /* __BSD_VISIBLE */

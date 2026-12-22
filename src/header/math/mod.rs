@@ -865,3 +865,14 @@ pub unsafe extern "C" fn y1(x: c_double) -> c_double {
 pub unsafe extern "C" fn yn(n: c_int, x: c_double) -> c_double {
     libm::yn(n, x)
 }
+
+unsafe extern "C" {
+    fn __fpclassifyd(x: c_double) -> c_int;
+}
+
+/// musl's name of `__fpclassifyd`, which its `fpclassify` and the macros built on it call
+/// (`__fpclassifyf` and `__fpclassifyl` have the same names in openlibm).
+#[unsafe(no_mangle)]
+pub extern "C" fn __fpclassify(x: c_double) -> c_int {
+    unsafe { __fpclassifyd(x) }
+}

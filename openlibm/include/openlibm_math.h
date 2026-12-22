@@ -73,8 +73,9 @@ extern const union __nan_un {
 #endif
 
 #if __ISO_C_VISIBLE >= 1999
-#define	FP_ILOGB0	(-INT_MAX)
-#define	FP_ILOGBNAN	INT_MAX
+/* The values of musl 1.2.5 for aarch64 (series 0.10 of stafeto). */
+#define	FP_ILOGB0	(-1-0x7fffffff)
+#define	FP_ILOGBNAN	(-1-0x7fffffff)
 
 #ifdef __MATH_BUILTIN_CONSTANTS
 #define	HUGE_VALF	__builtin_huge_valf()
@@ -99,11 +100,11 @@ extern const union __nan_un {
 #endif
 
 /* Symbolic constants to classify floating point numbers. */
-#define	FP_INFINITE	0x01
-#define	FP_NAN		0x02
-#define	FP_NORMAL	0x04
-#define	FP_SUBNORMAL	0x08
-#define	FP_ZERO		0x10
+#define	FP_NAN		0
+#define	FP_INFINITE	1
+#define	FP_ZERO		2
+#define	FP_SUBNORMAL	3
+#define	FP_NORMAL	4
 #define	fpclassify(x) \
     ((sizeof (x) == sizeof (float)) ? __fpclassifyf(x) \
     : (sizeof (x) == sizeof (double)) ? __fpclassifyd(x) \

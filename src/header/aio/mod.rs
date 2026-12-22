@@ -33,7 +33,7 @@ use crate::{
     out::Out,
     platform::{
         self, Pal, Sys,
-        types::{c_int, c_void, off_t, pid_t, pthread_t, size_t, ssize_t},
+        types::{c_char, c_int, c_void, off_t, pid_t, pthread_t, size_t, ssize_t},
     },
     sync::{Mutex, futex_wake},
 };
@@ -52,18 +52,32 @@ pub const LIO_NOWAIT: c_int = 1;
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/basedefs/aio.h.html>.
 #[repr(C)]
 pub struct aiocb {
+    // The layout of musl 1.2.5 for aarch64 (series 0.10): 168 bytes, aio_offset at 128.
     pub aio_fildes: c_int,
-    pub aio_offset: off_t,
+    pub aio_lio_opcode: c_int,
+    pub aio_reqprio: c_int,
     pub aio_buf: *mut c_void,
     pub aio_nbytes: size_t,
-    pub aio_reqprio: c_int,
     pub aio_sigevent: sigevent,
-    pub aio_lio_opcode: c_int,
+    __td: *mut c_void,
+    __lock: [c_int; 2],
     /// The error of the request: 0 or an error number.
     __error: c_int,
     /// The value the operation gave.
     __return: ssize_t,
+    pub aio_offset: off_t,
+    __next: *mut c_void,
+    __prev: *mut c_void,
+    __dummy4: [c_char; 16],
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(core::mem::size_of::<aiocb>() == 168);
+    assert!(core::mem::offset_of!(aiocb, aio_offset) == 128);
+    assert!(core::mem::offset_of!(aiocb, aio_sigevent) == 32);
+    assert!(core::mem::offset_of!(aiocb, aio_buf) == 16);
+};
 
 // The state word of a control block (`__error`): zero for a block that no
 // request was made with, then the request in progress, the request that

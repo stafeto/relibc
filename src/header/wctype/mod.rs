@@ -6,14 +6,14 @@ use self::casecmp::casemap;
 use crate::{
     c_str::CStr,
     header::{bits_locale_t::locale_t, ctype},
-    platform::types::{c_char, c_int, wint_t},
+    platform::types::{c_char, c_int, c_ulong, wint_t},
 };
 
 mod alpha;
 mod casecmp;
 mod punct;
 
-pub type wctype_t = u32;
+pub type wctype_t = c_ulong;
 pub type wctrans_t = *const i32;
 
 pub const WEOF: wint_t = 0xFFFF_FFFFu32;

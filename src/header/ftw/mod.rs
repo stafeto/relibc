@@ -15,13 +15,14 @@ use crate::{
 };
 
 // Types of the objects `ftw` and `nftw` visit.
-pub const FTW_F: c_int = 0;
-pub const FTW_D: c_int = 1;
-pub const FTW_DNR: c_int = 2;
-pub const FTW_DP: c_int = 3;
+// The values of musl 1.2.5 (series 0.10).
+pub const FTW_F: c_int = 1;
+pub const FTW_D: c_int = 2;
+pub const FTW_DNR: c_int = 3;
 pub const FTW_NS: c_int = 4;
 pub const FTW_SL: c_int = 5;
-pub const FTW_SLN: c_int = 6;
+pub const FTW_DP: c_int = 6;
+pub const FTW_SLN: c_int = 7;
 
 // Flags of `nftw`.
 pub const FTW_PHYS: c_int = 1;

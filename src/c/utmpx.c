@@ -8,16 +8,27 @@ typedef long ssize_t;
 typedef long off_t;
 typedef int pid_t;
 
+/* The layout of musl 1.2.5 for aarch64 (series 0.10): 400 bytes. */
 struct utmpx {
-    char ut_user[32];
-    char ut_id[4];
-    char ut_line[32];
-    pid_t ut_pid;
     short ut_type;
+    short __ut_pad1;
+    pid_t ut_pid;
+    char ut_line[32];
+    char ut_id[4];
+    char ut_user[32];
+    char ut_host[256];
+    struct {
+        short __e_termination;
+        short __e_exit;
+    } ut_exit;
+    int __ut_pad2;
+    int ut_session;
     struct {
         long tv_sec;
         long tv_usec;
     } ut_tv;
+    unsigned ut_addr_v6[4];
+    char __unused[20];
 };
 
 int *__errno_location(void);
