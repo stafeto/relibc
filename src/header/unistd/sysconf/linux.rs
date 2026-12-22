@@ -182,7 +182,7 @@ fn stafeto_option(name: c_int) -> Option<c_long> {
         _SC_MQ_OPEN_MAX => 20,
         _SC_MQ_PRIO_MAX => 32768,
         _SC_SEM_NSEMS_MAX => 256,
-        _SC_SEM_VALUE_MAX => 32767,
+        _SC_SEM_VALUE_MAX => crate::header::semaphore::SEM_VALUE_MAX as c_long,
         // A lowered process limit constrains allocation; infinity does not
         // enlarge the layer's physical descriptor table of 1 024 numbers.
         _SC_OPEN_MAX => {

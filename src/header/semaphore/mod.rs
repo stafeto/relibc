@@ -20,7 +20,7 @@ use crate::{
 };
 
 /// {SEM_VALUE_MAX}: the value of a semaphore at most.
-pub const SEM_VALUE_MAX: c_int = 32767;
+pub const SEM_VALUE_MAX: c_int = 2147483647;
 /// The value `sem_open` returns for a failure (SEM_FAILED of the header is 0).
 const SEM_FAILED: *mut sem_t = core::ptr::null_mut();
 
@@ -253,9 +253,12 @@ pub unsafe extern "C" fn sem_post(sem: *mut sem_t) -> c_int {
     {
         return (h.post)(id);
     }
-    unsafe { get(sem) }.post(1);
-
-    0
+    if unsafe { get(sem) }.post() {
+        0
+    } else {
+        platform::ERRNO.set(errno::EOVERFLOW);
+        -1
+    }
 }
 
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/sem_trywait.html>.

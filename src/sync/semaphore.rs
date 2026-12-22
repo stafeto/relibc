@@ -38,13 +38,24 @@ impl Semaphore {
 
     // TODO: Acquire-Release ordering?
 
-    pub fn post(&self, count: c_uint) {
-        self.count.fetch_add(count, Ordering::SeqCst);
+    pub fn post(&self) -> bool {
+        // The limit check and increment share one atomic update even
+        // when another process posts the last available unit.
+        if self
+            .count
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |value| {
+                (value < crate::header::semaphore::SEM_VALUE_MAX as c_uint).then(|| value + 1)
+            })
+            .is_err()
+        {
+            return false;
+        }
         // A unit wakes one waiter, and none when nobody waits; a waiter that
         // leaves without the unit (a deadline) passes the wake on.
         if self.waiters.load(Ordering::SeqCst) != 0 {
-            crate::sync::futex_wake(&self.count, count.min(i32::MAX as c_uint) as i32);
+            crate::sync::futex_wake(&self.count, 1);
         }
+        true
     }
 
     /// A woken waiter that leaves without taking its unit leaves it to the
