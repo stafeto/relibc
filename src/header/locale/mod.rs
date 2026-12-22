@@ -112,6 +112,12 @@ pub unsafe extern "C" fn setlocale(category: c_int, locale: *const c_char) -> *m
     match locale_for_name(name, from_environment) {
         Ok(loc_ptr) => {
             global.data.copy_category(&loc_ptr, category);
+            if category == LC_ALL {
+                // LC_ALL names every category (LC_CTYPE decides the encoding).
+                for each in 0..LC_ALL {
+                    global.set_name(each, CString::from_str(name).unwrap());
+                }
+            }
             let Some(name) = global.set_name(category, CString::from_str(name).unwrap()) else {
                 return ptr::null_mut();
             };
