@@ -293,6 +293,7 @@ fn locale_for_name(name: &str, _from_environment: bool) -> Result<Box<LocaleData
         let mut data = LocaleData::posix();
         if !name.is_empty() {
             data.name = CString::from_str(name).map_err(|_| Errno(errno::EINVAL))?;
+            data.utf8 = !matches!(name, "C" | "POSIX");
         }
         return Ok(data);
     }
@@ -303,6 +304,7 @@ fn locale_for_name(name: &str, _from_environment: bool) -> Result<Box<LocaleData
         Err(Errno(errno::ENOENT)) if !name.contains('/') && !name.starts_with('.') => {
             let mut data = LocaleData::posix();
             data.name = CString::from_str(name).map_err(|_| Errno(errno::EINVAL))?;
+            data.utf8 = true;
             Ok(data)
         }
         other => other,
