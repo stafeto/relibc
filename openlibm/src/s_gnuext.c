@@ -109,6 +109,8 @@ static const double exact_tens[] = {
 OLM_DLLEXPORT double
 exp10(double x)
 {
+	if (isnan(x))
+		return (x);
 	if (x >= 0 && x <= 22 && (double)(int)x == x)
 		return (exact_tens[(int)x]);
 	return (pow(10.0, x));
@@ -118,6 +120,8 @@ exp10(double x)
 OLM_DLLEXPORT float
 exp10f(float x)
 {
+	if (isnan(x))
+		return (x);
 	return ((float)pow(10.0, (double)x));
 }
 

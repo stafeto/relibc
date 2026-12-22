@@ -14,6 +14,8 @@
 OLM_DLLEXPORT long double
 exp10l(long double x)
 {
+	if (isnan(x))
+		return (x);
 	return (powl(10.0L, x));
 }
 
