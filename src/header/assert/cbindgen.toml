@@ -22,7 +22,7 @@ trailer = """
 # define assert(cond) (void) 0
 #else
 # define assert(cond) \
-  ((void)((cond) || (__assert_fail(__func__, __FILE__, __LINE__, #cond), 0)))
+  ((void)((cond) || (__assert_fail(#cond, __FILE__, __LINE__, __func__), 0)))
 #endif
 """
 language = "C"

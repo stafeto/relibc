@@ -17,7 +17,7 @@ after_includes = """
 // Return signal number that caused process to stop.
 #define WSTOPSIG(s) WEXITSTATUS(s)
 // True if WIFSIGNALED was true and creation of a core image was attempted.
-#define WCOREDUMP(s) (((s) & 0x80) != 0)
+#define WCOREDUMP(s) ((s) & 0x80)
 // True if child exited normally.
 #define WIFEXITED(s) (((s) & 0x7f) == 0)
 // True if child stopped due to uncaught signal.

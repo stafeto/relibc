@@ -840,11 +840,12 @@ pub unsafe extern "C" fn fopen(filename: *const c_char, mode: *const c_char) -> 
 /// Ensure the file is unlocked before calling this function, as it will attempt to lock the file
 /// itself.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn __fpurge(stream: *mut FILE) {
+pub unsafe extern "C" fn __fpurge(stream: *mut FILE) -> c_int {
     if !stream.is_null() {
         let mut stream = unsafe { (*stream).lock() };
         stream.purge();
     }
+    0
 }
 
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/fputc.html>.

@@ -20,10 +20,10 @@ use crate::{
 /// `func`, `file` and `cond` are guaranteed to be non-empty and valid.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __assert_fail(
-    func: *const c_char,
+    cond: *const c_char,
     file: *const c_char,
     line: c_int,
-    cond: *const c_char,
+    func: *const c_char,
 ) -> ! {
     // SAFETY: `func` corresponds to the identifier `__func__` which is
     // guaranteed to be non-empty and valid.

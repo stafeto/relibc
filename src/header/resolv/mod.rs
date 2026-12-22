@@ -7,7 +7,7 @@ use core::slice;
 
 use crate::{
     header::netdb::{H_ERRNO, NO_RECOVERY},
-    platform::types::{c_char, c_int},
+    platform::types::{c_char, c_int, c_uchar},
 };
 
 /// Non-POSIX. Nothing is kept between queries: returns 0.
@@ -23,7 +23,7 @@ pub unsafe extern "C" fn res_query(
     _dname: *const c_char,
     _class: c_int,
     _type: c_int,
-    _answer: *mut u8,
+    _answer: *mut c_uchar,
     _anslen: c_int,
 ) -> c_int {
     H_ERRNO.set(NO_RECOVERY);
@@ -36,7 +36,7 @@ pub unsafe extern "C" fn res_search(
     _dname: *const c_char,
     _class: c_int,
     _type: c_int,
-    _answer: *mut u8,
+    _answer: *mut c_uchar,
     _anslen: c_int,
 ) -> c_int {
     H_ERRNO.set(NO_RECOVERY);
@@ -46,9 +46,9 @@ pub unsafe extern "C" fn res_search(
 /// Non-POSIX. Fails as `res_query` does.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn res_send(
-    _msg: *const u8,
+    _msg: *const c_uchar,
     _msglen: c_int,
-    _answer: *mut u8,
+    _answer: *mut c_uchar,
     _anslen: c_int,
 ) -> c_int {
     H_ERRNO.set(NO_RECOVERY);
@@ -57,7 +57,7 @@ pub unsafe extern "C" fn res_send(
 
 /// Non-POSIX. The length of the (possibly compressed) name at `s`, or -1.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn dn_skipname(s: *const u8, end: *const u8) -> c_int {
+pub unsafe extern "C" fn dn_skipname(s: *const c_uchar, end: *const c_uchar) -> c_int {
     let mut p = s;
     while p < end {
         let n = unsafe { *p };
@@ -82,9 +82,9 @@ pub unsafe extern "C" fn dn_skipname(s: *const u8, end: *const u8) -> c_int {
 /// A compression pointer loop or a name that does not fit is -1.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_expand(
-    base: *const u8,
-    end: *const u8,
-    src: *const u8,
+    base: *const c_uchar,
+    end: *const c_uchar,
+    src: *const c_uchar,
     dest: *mut c_char,
     space: c_int,
 ) -> c_int {
