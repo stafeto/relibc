@@ -8,6 +8,7 @@ no_includes = true
 cpp_compat = true
 
 after_includes = """
+#include <bits/valist.h> // for va_list
 
 #define LOG_PRIMASK 0x07
 #define LOG_FACMASK 0x03f8
