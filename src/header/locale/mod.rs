@@ -51,10 +51,9 @@ pub unsafe extern "C" fn localeconv() -> *mut lconv {
     }
 }
 
-/// Whether the multibyte encoding of the calling thread is UTF-8: the name of
-/// its `LC_CTYPE` locale ends in `.UTF-8` or `.utf8`. The locale `"C"` (the
-/// start of every program) and `"POSIX"` have the single-byte encoding of
-/// musl: `MB_CUR_MAX` is 1 and a byte above 0x7f is the wide character
+/// Whether the multibyte encoding of the calling thread is UTF-8: every `LC_CTYPE` locale
+/// but `"C"` and `"POSIX"`, as in musl. The locale `"C"` (the start of every program) and
+/// `"POSIX"` have the single-byte encoding of musl: `MB_CUR_MAX` is 1 and a byte above 0x7f is the wide character
 /// 0xdf00 plus the byte.
 pub(crate) fn ctype_is_utf8() -> bool {
     // SAFETY: the locale pointers are never freed while in use by this thread; the global one
@@ -72,8 +71,8 @@ pub(crate) fn ctype_is_utf8() -> bool {
             return false;
         }
     };
-    let lower: alloc::vec::Vec<u8> = name.iter().map(u8::to_ascii_lowercase).collect();
-    lower.ends_with(b".utf-8") || lower.ends_with(b".utf8") || lower == b"utf-8"
+    // musl: every locale but "C" and "POSIX" has the UTF-8 encoding.
+    name != b"C" && name != b"POSIX"
 }
 
 fn is_posix_locale_name(name: &str) -> bool {
@@ -244,7 +243,8 @@ fn environment_locale_name(category: c_int) -> String {
     non_empty_env(b"LC_ALL")
         .or_else(|| own.and_then(non_empty_env))
         .or_else(|| non_empty_env(b"LANG"))
-        .unwrap_or_else(|| String::from("C"))
+        // musl: with none of them set, "" names C.UTF-8 (a program that never calls setlocale stays in "C").
+        .unwrap_or_else(|| String::from("C.UTF-8"))
 }
 
 /// Whether the process started in the secure mode (AT_SECURE).
@@ -263,16 +263,19 @@ fn secure_mode() -> bool {
 /// of the form `<something>.UTF-8` or `.utf8` with no file takes the data of
 /// C.UTF-8 under its own name: the user's variable names a locale this
 /// system lacks, and the program goes on with the one encoding it has.
-fn locale_for_name(name: &str, from_environment: bool) -> Result<Box<LocaleData>, Errno> {
+fn locale_for_name(name: &str, _from_environment: bool) -> Result<Box<LocaleData>, Errno> {
     if is_posix_locale_name(name) {
-        return Ok(LocaleData::posix());
+        let mut data = LocaleData::posix();
+        if !name.is_empty() {
+            data.name = CString::from_str(name).map_err(|_| Errno(errno::EINVAL))?;
+        }
+        return Ok(data);
     }
     match load_locale_file(name) {
-        Err(Errno(errno::ENOENT))
-            if from_environment
-                && !name.contains('/')
-                && (name.ends_with(".UTF-8") || name.ends_with(".utf8")) =>
-        {
+        // As in musl: a name with no definition file is kept under its own name with the data
+        // of C.UTF-8 (the one encoding is UTF-8), so that a program that sets `LANG=en_US` or
+        // `ru_RU.KOI8-R` goes on. A name with a slash or a dot first is refused.
+        Err(Errno(errno::ENOENT)) if !name.contains('/') && !name.starts_with('.') => {
             let mut data = LocaleData::posix();
             data.name = CString::from_str(name).map_err(|_| Errno(errno::EINVAL))?;
             Ok(data)
