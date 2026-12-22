@@ -430,10 +430,9 @@ pub(super) fn sysconf_impl(name: c_int) -> c_long {
         _SC_XOPEN_STREAMS => 0,
         _SC_THREAD_ROBUST_PRIO_INHERIT => -1,
         _SC_THREAD_ROBUST_PRIO_PROTECT => -1,
-        // TODO: Working getauxval
-        // stafeto: what the layer needs, which MINSIGSTKSZ and SIGSTKSZ say.
+        // AT_MINSIGSTKSZ includes the delivery allowance of the running layer.
         #[cfg(stafeto)]
-        _SC_MINSIGSTKSZ => 12288,
+        _SC_MINSIGSTKSZ => crate::header::sys_auxv::getauxval(51) as c_long,
         #[cfg(stafeto)]
         _SC_SIGSTKSZ => 49152,
         #[cfg(not(stafeto))]
