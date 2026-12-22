@@ -27,13 +27,26 @@ use crate::{
 
 use crate::sync::{Mutex, waitval::Waitval};
 
+/// The main thread's stack: its lowest address and its size. On stafeto the
+/// loader made it right under the top of the lower half and the layer's map
+/// holds it; a program with no such piece (a boot image's) gives a null base
+/// and size 0.
+#[cfg(target_os = "linux")]
+fn main_stack() -> (*mut c_void, usize) {
+    #[cfg(stafeto)]
+    if let Some((base, size)) = crate::platform::sys::main_stack() {
+        return (base, size);
+    }
+    (ptr::null_mut(), 0)
+}
+
 /// Called only by the main thread, as part of relibc_start.
 pub unsafe fn init() {
     //TODO: what is the best way to get these values?
     #[cfg(target_os = "redox")]
     let (stack_base, stack_size) = ((STACK_TOP - STACK_SIZE) as *mut c_void, STACK_SIZE);
     #[cfg(target_os = "linux")]
-    let (stack_base, stack_size) = (ptr::null_mut(), 0);
+    let (stack_base, stack_size) = main_stack();
 
     let thread = Pthread {
         waitval: Waitval::new(),

@@ -229,6 +229,10 @@ unsafe extern "C" {
     /// The stack of a new thread: `size` bytes with `guard` bytes of hole
     /// below them. Its lowest address, or a negated errno.
     fn stafeto_stack_map(size: usize, guard: usize) -> isize;
+    /// The main thread's stack: its lowest address and its size in bytes
+    /// into the two words at `out`; 0, or a negated errno (ENOENT when the
+    /// layer's map holds no stack the loader made).
+    fn stafeto_main_stack(out: *mut usize) -> c_int;
     fn stafeto_ioctl(fd: c_int, request: c_ulong, arg: *mut c_void) -> c_int;
     fn stafeto_tcgetattr(fd: c_int, out: *mut c_void) -> c_int;
     /// The name of the terminal `fd` is, NUL-terminated, into `len` bytes at
@@ -697,6 +701,14 @@ pub(crate) fn thread_leaving() {
 /// guard costs no quota. The lowest address of the stack.
 pub(crate) fn stack_map(size: usize, guard: usize) -> Result<*mut c_void> {
     ret(unsafe { stafeto_stack_map(size, guard) }).map(|address| address as *mut c_void)
+}
+
+/// The main thread's stack: its lowest address and its size, when the layer's
+/// map holds the stack the loader made.
+pub(crate) fn main_stack() -> Option<(*mut c_void, usize)> {
+    let mut words = [0usize; 2];
+    (unsafe { stafeto_main_stack(words.as_mut_ptr()) } == 0)
+        .then_some((words[0] as *mut c_void, words[1]))
 }
 
 /// Frees the stacks and blocks of released threads that ended.
