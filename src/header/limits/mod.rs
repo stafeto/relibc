@@ -35,7 +35,7 @@ pub(crate) const PATH_BUF: usize = PATH_MAX;
 #[cfg(stafeto)]
 pub(crate) const LAYER_PATH_MAX: usize = 512;
 /// Maximum length of the arguments of the exec functions with the
-/// environment: the stafeto layer takes 64 KiB of strings and pointers of
+/// environment: the stafeto layer takes 128 KiB of strings and pointers of
 /// `argv` and `envp` (proto_loader::ARG_MAX); limits.h defines the same
 /// value (cbindgen.toml).
 #[cfg(stafeto)]
@@ -43,11 +43,11 @@ pub const ARG_MAX: usize = 131072;
 /// stafeto: the strings and pointers of `argv` and `envp` the layer takes
 /// (`proto_loader::ARG_MAX`), which `sysconf(_SC_ARG_MAX)` says.
 #[cfg(stafeto)]
-pub(crate) const LAYER_ARG_MAX: usize = 65536;
+pub(crate) const LAYER_ARG_MAX: usize = 131072;
 /// stafeto: the supplementary groups of a process record, which
 /// `sysconf(_SC_NGROUPS_MAX)` says.
 #[cfg(stafeto)]
-pub(crate) const LAYER_NGROUPS_MAX: usize = 16;
+pub(crate) const LAYER_NGROUPS_MAX: usize = 32;
 /// Maximum number of simultaneous supplementary group IDs per process.
 pub const NGROUPS_MAX: usize = 32;
 /// Maximum number of `iovec` structures that one process has available for

@@ -225,12 +225,12 @@ pub(super) fn sysconf_impl(name: c_int) -> c_long {
     // Values from musl which we can assume is correct.
     match name {
         _SC_CLK_TCK => 100,
-        // stafeto: what the layer takes (the header says musl's 131072).
+        // stafeto: what the layer takes (the same as the header).
         #[cfg(stafeto)]
         _SC_ARG_MAX => crate::header::limits::LAYER_ARG_MAX as c_long,
         // TODO: getrlimit
         _SC_CHILD_MAX => -1,
-        // stafeto: the process record holds sixteen groups (the header says musl's 32).
+        // stafeto: the process record holds 32 groups (the same as the header).
         #[cfg(stafeto)]
         _SC_NGROUPS_MAX => crate::header::limits::LAYER_NGROUPS_MAX as c_long,
         #[cfg(not(stafeto))]
