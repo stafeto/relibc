@@ -45,6 +45,7 @@ pub const MM_PRINT: c_long = 256;
 pub const MM_CONSOLE: c_long = 512;
 
 /// Class argument.
+/// cbindgen:ignore
 pub const MM_NULLMC: c_long = 0;
 
 /// Error causing application to halt.

@@ -15,6 +15,7 @@
 sys_includes = ["features.h"]
 include_guard = "_RELIBC_SIGNAL_H"
 after_includes = """
+#define SA_RESETHAND 0x80000000 // unsigned int, as in musl 1.2.5
 #define __relibc_aligned(n) __attribute__((aligned(n)))
 #include <bits/size-t.h>        // for size_t from sys/types.h
 #include <bits/pid-t.h>         // for pid_t from sys/types.h

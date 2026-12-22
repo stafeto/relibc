@@ -64,6 +64,7 @@ pub const SA_RESTART: usize = 0x1000_0000;
 pub const SA_NODEFER: usize = 0x4000_0000;
 /// Causes signal dispositions to be set to `SIG_DFL` on entry to signal
 /// handlers.
+/// cbindgen:ignore
 pub const SA_RESETHAND: usize = 0x8000_0000;
 /// Non-POSIX, see <https://www.man7.org/linux/man-pages/man2/sigaction.2.html>.
 ///

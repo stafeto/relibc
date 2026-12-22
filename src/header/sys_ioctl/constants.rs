@@ -52,10 +52,12 @@ pub const FIONBIO: c_ulong = 0x5421;
 pub const TIOCSPTLCK: c_ulong = 0x4004_5431;
 /// Place the current lock state of the pseudoterminal slave device in the
 /// location pointed to by `lock`.
+/// cbindgen:ignore
 pub const TIOCGPTLCK: c_ulong = 0x8004_5439;
 
 /// Obtain device unit number, which can be used to generate the filename of
 /// the pseudo-terminal slave device.
+/// cbindgen:ignore
 pub const TIOCGPTN: c_ulong = 0x8004_5430;
 /// POSIX `sockatmark()` from `sys/socket.h` is intended to replace this.
 pub const SIOCATMARK: c_ulong = 0x8905;

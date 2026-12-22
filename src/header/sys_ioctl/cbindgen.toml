@@ -1,5 +1,10 @@
 include_guard = "_RELIBC_SYS_IOCTL_H"
 after_includes = """
+#define TIOCGPTN 0x80045430 // unsigned int, as in musl 1.2.5
+#define TIOCGPTLCK 0x80045439
+#define TIOCGDEV 0x80045432
+#define TIOCGPKT 0x80045438
+#define TIOCGEXCL 0x80045440
 #include <bits/winsize.h> // for winsize from termios.h
 
 // Shamelessly copy-pasted from musl
