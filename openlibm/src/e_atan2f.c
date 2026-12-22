@@ -16,6 +16,7 @@
 #include "cdefs-compat.h"
 //__FBSDID("$FreeBSD: src/lib/msun/src/e_atan2f.c,v 1.12 2008/08/03 17:39:54 das Exp $");
 
+#include <float.h>
 #include <openlibm_math.h>
 
 #include "math_private.h"
@@ -101,7 +102,16 @@ __ieee754_atan2f_orig(float y, float x)
 OLM_DLLEXPORT float
 __ieee754_atan2f(float y, float x)
 {
-	if (isfinite(x) && isfinite(y) && x != 0 && y != 0)
-		return (float)atan2((double)y, (double)x);
+	if (isfinite(x) && isfinite(y) && x != 0 && y != 0) {
+		float z = (float)atan2((double)y, (double)x);
+
+		/* The result is never exact, so a subnormal one is tiny and
+		 * inexact: the conversion raised UNDERFLOW only when it
+		 * rounded, and a subnormal float of a double that fits it
+		 * did not round. */
+		if (fabsf(z) < FLT_MIN)
+			OLM_FORCE_EVAL(z * z);
+		return (z);
+	}
 	return __ieee754_atan2f_orig(y, x);
 }
