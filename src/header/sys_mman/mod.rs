@@ -258,7 +258,16 @@ pub unsafe extern "C" fn shm_open(name: *const c_char, oflag: c_int, mode: mode_
     }
     let path = unsafe { shm_path(name) };
     // The descriptor is closed on exec (POSIX).
-    unsafe { fcntl::open(path.as_ptr(), oflag | fcntl::O_CLOEXEC, mode) }
+    // shm_open is not a cancellation point: the open inside it must not act
+    // on a pending request (musl disables cancellation around it too).
+    #[cfg(stafeto)]
+    let state = crate::pthread::set_cancel_state(crate::header::pthread::PTHREAD_CANCEL_DISABLE);
+    let fd = unsafe { fcntl::open(path.as_ptr(), oflag | fcntl::O_CLOEXEC, mode) };
+    #[cfg(stafeto)]
+    if let Ok(old) = state {
+        let _ = crate::pthread::set_cancel_state(old);
+    }
+    fd
 }
 
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/shm_unlink.html>.
