@@ -88,9 +88,8 @@ fn pc(name: c_int) -> c_long {
         _PC_MAX_CANON => MAX_CANON,
         _PC_MAX_INPUT => MAX_INPUT,
         _PC_NAME_MAX => NAME_MAX.try_into().unwrap_or(-1),
-        #[cfg(stafeto)]
-        _PC_PATH_MAX => crate::header::limits::LAYER_PATH_MAX as c_long,
-        #[cfg(not(stafeto))]
+        // stafeto: the library takes 4095 bytes and a terminator and brings a longer directory part
+        // down to what the services take, so the answer is the one of limits.h.
         _PC_PATH_MAX => crate::header::limits::PATH_MAX.try_into().unwrap_or(-1),
         #[cfg(stafeto)]
         _PC_PIPE_BUF => crate::header::limits::LAYER_PIPE_ATOMIC,
