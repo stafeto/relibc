@@ -491,6 +491,13 @@ fn remember_detached(thread: &Pthread) {
 }
 
 pub unsafe fn join(thread: &Pthread) -> Result<Retval, Errno> {
+    // stafeto: pthread_join is a cancellation point that acts on a pending
+    // request when it is called, whether or not the target has ended
+    // (POSIX.1-2024 2.9.5.2; musl does the same).
+    #[cfg(stafeto)]
+    unsafe {
+        testcancel()
+    };
     #[cfg(stafeto)]
     match standing(thread) {
         Standing::Live => {}
