@@ -25,6 +25,13 @@ const FUTEX_WAIT: c_int = 0;
 const FUTEX_WAKE: c_int = 1;
 #[cfg(stafeto)]
 const FUTEX_PRIVATE_FLAG: c_int = 128;
+#[cfg(stafeto)]
+const FUTEX_WAIT_BITSET: c_int = 9;
+#[cfg(stafeto)]
+const FUTEX_WAKE_BITSET: c_int = 10;
+/// The mask of a wait or a wake by bit set that the layer takes: every bit.
+#[cfg(stafeto)]
+const FUTEX_BITSET_MATCH_ANY: u32 = u32::MAX;
 
 /// Non-POSIX. stafeto has no Linux system calls: every number fails with
 /// ENOSYS, with one exception. `futex` (98) with `FUTEX_WAIT` or `FUTEX_WAKE`,
@@ -34,9 +41,11 @@ const FUTEX_PRIVATE_FLAG: c_int = 128;
 /// the address's value refuses fails with EAGAIN, one that ends at its timeout
 /// with ETIMEDOUT. A null address fails with EFAULT, a misaligned one and a
 /// timeout with a negative field or a nanosecond count outside [0, 1e9) with
-/// EINVAL. Other operations (requeue, bit sets, priority inheritance) and the
-/// flag `FUTEX_CLOCK_REALTIME` (the timeout stays relative on the monotonic
-/// clock) fail with ENOSYS.
+/// EINVAL. `FUTEX_WAIT_BITSET` and `FUTEX_WAKE_BITSET` (Rust std waits with
+/// them) take the mask of every bit and no other (EINVAL); the timeout of
+/// `FUTEX_WAIT_BITSET` is absolute on CLOCK_MONOTONIC. Other operations
+/// (requeue, priority inheritance) and the flag `FUTEX_CLOCK_REALTIME` (the
+/// clock stays monotonic) fail with ENOSYS.
 #[cfg(stafeto)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn syscall(sysno: c_long, mut args: ...) -> c_long {
@@ -109,6 +118,59 @@ pub unsafe extern "C" fn syscall(sysno: c_long, mut args: ...) -> c_long {
             };
             match unsafe { Sys::futex_wait(addr, val, deadline.as_ref()) } {
                 Ok(()) => 0,
+                Err(Errno(e)) => {
+                    ERRNO.set(e);
+                    -1
+                }
+            }
+        }
+        FUTEX_WAIT_BITSET => {
+            // SAFETY: the call passes the timeout, the second address and the mask.
+            let (timeout, _addr2, mask) = unsafe {
+                (
+                    args.next_arg::<*const timespec>(),
+                    args.next_arg::<*mut u32>(),
+                    args.next_arg::<u32>(),
+                )
+            };
+            if mask != FUTEX_BITSET_MATCH_ANY {
+                ERRNO.set(EINVAL);
+                return -1;
+            }
+            // The deadline is absolute on CLOCK_MONOTONIC, as the layer takes it.
+            let deadline = if timeout.is_null() {
+                None
+            } else {
+                // SAFETY: a non-null timeout points to a timespec.
+                let absolute = unsafe { *timeout };
+                if absolute.tv_sec < 0 || absolute.tv_nsec < 0 || absolute.tv_nsec >= 1_000_000_000
+                {
+                    ERRNO.set(EINVAL);
+                    return -1;
+                }
+                Some(absolute)
+            };
+            match unsafe { Sys::futex_wait(addr, val, deadline.as_ref()) } {
+                Ok(()) => 0,
+                Err(Errno(e)) => {
+                    ERRNO.set(e);
+                    -1
+                }
+            }
+        }
+        FUTEX_WAKE_BITSET => {
+            // SAFETY: the call passes the timeout and the second address (unused) and the mask.
+            let mask = unsafe {
+                let _ = args.next_arg::<*const timespec>();
+                let _ = args.next_arg::<*mut u32>();
+                args.next_arg::<u32>()
+            };
+            if mask != FUTEX_BITSET_MATCH_ANY {
+                ERRNO.set(EINVAL);
+                return -1;
+            }
+            match unsafe { Sys::futex_wake(addr, val) } {
+                Ok(woken) => woken as c_long,
                 Err(Errno(e)) => {
                     ERRNO.set(e);
                     -1
