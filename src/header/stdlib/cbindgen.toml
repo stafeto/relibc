@@ -22,6 +22,8 @@ trailer = """
 #ifndef _RELIBC_STDLIB_EXTRA_H
 #define _RELIBC_STDLIB_EXTRA_H
 
+#define MB_CUR_MAX (__ctype_get_mb_cur_max())
+
 #ifdef __cplusplus
 extern "C" {
 #endif

@@ -45,34 +45,78 @@ fn utf8_char_width(b: u8) -> usize {
 }
 
 //It's guaranteed that we don't have any nullpointers here
-pub unsafe fn mbrtowc(pwc: *mut wchar_t, s: *const c_char, n: usize, _ps: *mut mbstate_t) -> usize {
-    let size = utf8_char_width(unsafe { CCharPtrToU8::from_const(s) });
-    if size > n {
-        platform::ERRNO.set(errno::EILSEQ);
+pub unsafe fn mbrtowc(pwc: *mut wchar_t, s: *const c_char, n: usize, ps: *mut mbstate_t) -> usize {
+    if n == 0 {
         return (-2isize).cast_unsigned();
     }
-    if size == 0 {
+    let state = unsafe { &mut *ps };
+    // The locale "C" is single-byte as in musl: a byte above 0x7f is the wide character
+    // 0xdf00 plus the byte, which wcrtomb turns back.
+    if !crate::header::locale::ctype_is_utf8() {
+        let byte = unsafe { CCharPtrToU8::from_const(s) };
+        let wc = if byte < 0x80 {
+            wchar_t::from(byte)
+        } else {
+            0xdf00 + wchar_t::from(byte)
+        };
+        if !pwc.is_null() {
+            unsafe { *pwc = wc };
+        }
+        return usize::from(byte != 0);
+    }
+    // The bytes of an incomplete sequence an earlier call kept come first.
+    let pending = (state.__count_and_surrogate & 0xff) as usize;
+    let mut buf = [0u8; 4];
+    buf[..4].copy_from_slice(&state.__bytes.to_le_bytes());
+    let first = if pending > 0 {
+        buf[0]
+    } else {
+        unsafe { CCharPtrToU8::from_const(s) }
+    };
+    let size = utf8_char_width(first);
+    if size == 0 || pending >= size {
+        *state = mbstate_t::new();
         platform::ERRNO.set(errno::EILSEQ);
         return (-1isize).cast_unsigned();
     }
-
-    let slice = unsafe { slice::from_raw_parts(s.cast::<u8>(), size) };
-    let Ok(wc) = str::from_utf8(slice) else {
+    let take = core::cmp::min(size - pending, n);
+    let input = unsafe { slice::from_raw_parts(s.cast::<u8>(), take) };
+    buf[pending..pending + take].copy_from_slice(input);
+    if pending + take < size {
+        // Incomplete: keep what there is and ask for more (no errno).
+        let mut kept = [0u8; 4];
+        kept[..pending + take].copy_from_slice(&buf[..pending + take]);
+        state.__bytes = u32::from_le_bytes(kept);
+        state.__count_and_surrogate = (pending + take) as u32;
+        return (-2isize).cast_unsigned();
+    }
+    *state = mbstate_t::new();
+    let Ok(wc) = str::from_utf8(&buf[..size]) else {
         platform::ERRNO.set(errno::EILSEQ);
         return (-1isize).cast_unsigned();
     };
-
     let result: wchar_t = wc.chars().next().expect("wc should not be empty") as wchar_t;
-
     if !pwc.is_null() {
         unsafe { *pwc = result };
     }
-
-    if result != 0 { size } else { 0 }
+    if result != 0 { take } else { 0 }
 }
 
 //It's guaranteed that we don't have any nullpointers here
 pub unsafe fn wcrtomb(s: *mut c_char, wc: wchar_t, _ps: *mut mbstate_t) -> usize {
+    if !crate::header::locale::ctype_is_utf8() {
+        // The single-byte locale "C": the ASCII range and the 0xdf80 to 0xdfff of mbrtowc.
+        let byte = match wc {
+            0..=0x7f => wc as u8,
+            0xdf80..=0xdfff => (wc - 0xdf00) as u8,
+            _ => {
+                platform::ERRNO.set(errno::EILSEQ);
+                return (-1isize).cast_unsigned();
+            }
+        };
+        unsafe { *s.cast::<u8>() = byte };
+        return 1;
+    }
     let dc = char::from_u32(wc as u32);
 
     if dc.is_none() {

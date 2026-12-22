@@ -50,8 +50,21 @@ pub const EXIT_SUCCESS: c_int = 0;
 pub const RAND_MAX: c_int = 2_147_483_647;
 
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/basedefs/stdlib.h.html>.
-//Maximum number of bytes in a multibyte character for the current locale
+//Maximum number of bytes in a multibyte character in any locale; the header's
+//MB_CUR_MAX is a call of `__ctype_get_mb_cur_max`.
+/// cbindgen:ignore
 pub const MB_CUR_MAX: c_int = 4;
+
+/// Maximum number of bytes in a multibyte character for the current locale
+/// (what musl's `MB_CUR_MAX` expands to): 1 in the locale "C", 4 in a UTF-8 one.
+#[unsafe(no_mangle)]
+pub extern "C" fn __ctype_get_mb_cur_max() -> c_int {
+    if crate::header::locale::ctype_is_utf8() {
+        MB_CUR_MAX
+    } else {
+        1
+    }
+}
 /// Actually specified for `limits.h`?
 //Maximum number of bytes in a multibyte characters for any locale
 pub const MB_LEN_MAX: c_int = 4;
@@ -822,7 +835,11 @@ pub unsafe extern "C" fn mbstowcs(pwcs: *mut wchar_t, mut s: *const c_char, n: s
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mbtowc(pwc: *mut wchar_t, s: *const c_char, n: size_t) -> c_int {
     let mut state: mbstate_t = mbstate_t::new();
-    (unsafe { mbrtowc(pwc, s, n, &raw mut state) }) as c_int
+    // An incomplete character is -1 here (mbtowc keeps no state).
+    match unsafe { mbrtowc(pwc, s, n, &raw mut state) } {
+        r if r == (-2isize).cast_unsigned() => -1,
+        r => r as c_int,
+    }
 }
 
 /// What one try of a temporary name came to.

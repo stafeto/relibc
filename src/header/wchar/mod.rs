@@ -104,7 +104,9 @@ pub unsafe fn fgetwc_unlocked(stream: *mut FILE) -> wint_t {
         bytes_read += 1;
 
         if bytes_read == 1 {
-            encoded_length = if let Some(el) = get_char_encoded_length(buf[0]) {
+            encoded_length = if !crate::header::locale::ctype_is_utf8() {
+                1
+            } else if let Some(el) = get_char_encoded_length(buf[0]) {
                 el
             } else {
                 unsafe {
@@ -1221,7 +1223,13 @@ pub unsafe extern "C" fn wcstof(ptr: *const wchar_t, end: *mut *mut wchar_t) -> 
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/wctob.html>.
 #[unsafe(no_mangle)]
 pub extern "C" fn wctob(c: wint_t) -> c_int {
-    if c <= 0x7F { c as c_int } else { EOF }
+    if c <= 0x7F {
+        c as c_int
+    } else if (0xdf80..=0xdfff).contains(&c) && !crate::header::locale::ctype_is_utf8() {
+        (c - 0xdf00) as c_int
+    } else {
+        EOF
+    }
 }
 
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/wcwidth.html>.

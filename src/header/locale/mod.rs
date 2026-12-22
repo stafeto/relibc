@@ -51,6 +51,31 @@ pub unsafe extern "C" fn localeconv() -> *mut lconv {
     }
 }
 
+/// Whether the multibyte encoding of the calling thread is UTF-8: the name of
+/// its `LC_CTYPE` locale ends in `.UTF-8` or `.utf8`. The locale `"C"` (the
+/// start of every program) and `"POSIX"` have the single-byte encoding of
+/// musl: `MB_CUR_MAX` is 1 and a byte above 0x7f is the wide character
+/// 0xdf00 plus the byte.
+pub(crate) fn ctype_is_utf8() -> bool {
+    // SAFETY: the locale pointers are never freed while in use by this thread; the global one
+    // is set once and never null again.
+    let name = unsafe {
+        let own = THREAD_LOCALE;
+        if !own.is_null() {
+            (*own).name.to_bytes().to_vec()
+        } else if !GLOBAL_LOCALE.is_null() {
+            match (*GLOBAL_LOCALE).get_name(LC_CTYPE) {
+                Some(name) => name.to_bytes().to_vec(),
+                None => return false,
+            }
+        } else {
+            return false;
+        }
+    };
+    let lower: alloc::vec::Vec<u8> = name.iter().map(u8::to_ascii_lowercase).collect();
+    lower.ends_with(b".utf-8") || lower.ends_with(b".utf8") || lower == b"utf-8"
+}
+
 fn is_posix_locale_name(name: &str) -> bool {
     matches!(
         name,
