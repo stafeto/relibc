@@ -12,6 +12,6 @@ if [ -z "$target" ]; then
 fi
 
 for sym in cbrtf ceilf copysignf fabsf fdimf floorf fmaf fmaxf fminf fmodf rintf roundf sqrtf truncf \
-            cbrt ceil copysign fabs fdim floor fmax fmin fmod rint round sqrt trunc; do \
+            cbrt ceil copysign fabs fdim floor fma fmax fmin fmod rint round sqrt trunc; do \
     "$OBJCOPY" --globalize-symbol=$sym --strip-symbol=$sym "$target"; \
 done
