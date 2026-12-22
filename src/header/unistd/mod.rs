@@ -727,12 +727,14 @@ pub extern "C" fn getlogin_r(name: *mut c_char, namesize: size_t) -> c_int {
     // that has a terminal. A process with no terminal has no login (ENXIO).
     #[repr(C)]
     struct Utmpx {
-        user: [c_char; 32],
-        id: [c_char; 4],
-        line: [c_char; 32],
-        pid: pid_t,
+        // struct utmpx of musl: 400 bytes.
         kind: c_short,
-        time: [i64; 2],
+        pad: c_short,
+        pid: pid_t,
+        line: [c_char; 32],
+        id: [c_char; 4],
+        user: [c_char; 32],
+        rest: [u8; 400 - 76 - 0],
     }
     const USER_PROCESS: c_short = 7;
     const LOGIN_PROCESS: c_short = 6;
