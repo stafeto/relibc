@@ -430,9 +430,16 @@ pub(super) fn sysconf_impl(name: c_int) -> c_long {
         _SC_XOPEN_STREAMS => 0,
         _SC_THREAD_ROBUST_PRIO_INHERIT => -1,
         _SC_THREAD_ROBUST_PRIO_PROTECT => -1,
-        // AT_MINSIGSTKSZ includes the delivery allowance of the running layer.
+        // AT_MINSIGSTKSZ (51) is the delivery allowance of the running layer, which both start
+        // paths publish; a vector without it (a start by other means) gets the same 16384.
         #[cfg(stafeto)]
-        _SC_MINSIGSTKSZ => crate::header::sys_auxv::getauxval(51) as c_long,
+        _SC_MINSIGSTKSZ => {
+            // getauxval sets errno for a missing entry; sysconf leaves it as it was.
+            let saved = crate::platform::ERRNO.get();
+            let value = crate::header::sys_auxv::getauxval(51);
+            crate::platform::ERRNO.set(saved);
+            if value == 0 { 16384 } else { value as c_long }
+        }
         #[cfg(stafeto)]
         _SC_SIGSTKSZ => 49152,
         #[cfg(not(stafeto))]
