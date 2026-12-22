@@ -4,7 +4,7 @@ use core::{
     mem,
     ops::{Deref, DerefMut},
     ptr, slice,
-    sync::atomic::AtomicBool,
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use generic_rt::GenericTcb;
 
@@ -17,6 +17,22 @@ use crate::{
 };
 
 use super::linker::DlError;
+
+/// The bytes between the thread pointer and the start of the executable's TLS
+/// block on AArch64: 16, or the block's alignment when that is larger (the
+/// offset lld writes into local-exec code). Written once before the first
+/// `activate`.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+static TLS_GAP: AtomicUsize = AtomicUsize::new(16);
+
+/// Sets the gap for an executable whose TLS block has alignment `align`.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(super) fn set_tls_gap(align: usize) {
+    // The gap stays 16 under the deliberate break.
+    if !cfg!(feature = "break-tls-gap") {
+        TLS_GAP.store(align.max(16), Ordering::Relaxed);
+    }
+}
 
 #[repr(C)]
 #[derive(Debug, Clone)]
@@ -392,7 +408,7 @@ impl Tcb {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     unsafe fn os_arch_activate(_os: &OsSpecific, tls_end: usize, tls_len: usize) {
         // Uses ABI page
-        let abi_ptr = tls_end - tls_len - 16;
+        let abi_ptr = tls_end - tls_len - TLS_GAP.load(Ordering::Relaxed);
         unsafe {
             core::ptr::write(abi_ptr as *mut usize, tls_end);
             core::arch::asm!(

@@ -37,17 +37,19 @@ pub(super) fn checked(d: &Descriptor, length: usize) -> Option<Layout> {
     if d.version != 1 || d.image_len > d.tls_len || (d.image_len != 0 && d.image.is_null()) {
         return None;
     }
-    // AArch64 TLS starts TP+16; alignment padding belongs to the same page.
+    // AArch64 TLS starts at TP + max(16, alignment), as lld writes it; the
+    // alignment padding belongs to the same page.
     if !d.tls_align.is_power_of_two() {
         return None;
     }
-    let tls = align(16, d.tls_align.max(16))?;
+    let gap = d.tls_align.max(16);
+    let tls = align(gap, gap)?;
     let tcb = align(tls.checked_add(d.tls_len)?, d.tcb_align)?;
     let master = align(tcb.checked_add(d.tcb_len)?, 8)?;
     let dtv = align(master.checked_add(32)?, 8)?;
     let end = dtv.checked_add(8)?;
     (end <= length).then_some(Layout {
-        tp: tls - 16,
+        tp: tls - gap,
         tls,
         tls_len: tcb - tls,
         tcb,
@@ -107,9 +109,36 @@ mod tests {
         let mut d = descriptor();
         d.tls_align = 32;
         let l = checked(&d, 4096).unwrap();
-        assert_eq!(l.tp, 16);
+        assert_eq!(l.tp, 0);
         assert_eq!(l.tls, 32);
         assert_eq!(l.tcb, 128);
+    }
+    #[test]
+    fn tp_sits_max_16_and_alignment_below_the_block() {
+        // (alignment, tp, tls): the thread pointer stays a multiple of the
+        // alignment and the block starts a gap above it.
+        for (alignment, tp, tls) in [
+            (1, 0, 16),
+            (16, 0, 16),
+            (32, 0, 32),
+            (64, 0, 64),
+            (2048, 0, 2048),
+        ] {
+            let mut d = descriptor();
+            d.tls_align = alignment;
+            d.tls_len = 84;
+            let l = checked(&d, 4096).unwrap_or_else(|| panic!("alignment {alignment}"));
+            assert_eq!((l.tp, l.tls), (tp, tls), "alignment {alignment}");
+            assert_eq!(l.tls - l.tp, alignment.max(16));
+            assert_eq!(l.tp % alignment, 0);
+        }
+        // 4096 leaves no room in the native page.
+        let mut d = descriptor();
+        d.tls_align = 4096;
+        assert!(checked(&d, 4096).is_none());
+        // A larger page holds it.
+        let l = checked(&d, 16384).unwrap();
+        assert_eq!((l.tp, l.tls), (0, 4096));
     }
     #[test]
     fn exact_page_boundary_and_zero_image() {
