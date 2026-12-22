@@ -21,6 +21,7 @@ pub const IN_DELETE_SELF: u32 = 0x0000_0400;
 pub const IN_MOVE_SELF: u32 = 0x0000_0800;
 
 /// See <https://www.man7.org/linux/man-pages/man7/inotify.7.html>.
+/// cbindgen:ignore
 #[repr(C)]
 pub struct inotify_event {
     pub wd: c_int,
