@@ -83,6 +83,8 @@ __ieee754_asin(double x)
 	    return (x-x)/(x-x);		/* asin(|x|>1) is NaN */   
 	} else if (ix<0x3fe00000) {	/* |x|<0.5 */
 	    if(ix<0x3e500000) {		/* if |x| < 2**-26 */
+		if(ix<0x00100000)	/* subnormal x: raise underflow */
+		    OLM_FORCE_EVAL((float)x);
 		if(huge+x>one) return x;/* return x with inexact if x!=0*/
 	    }
 	    t = x*x;
