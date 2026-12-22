@@ -30,8 +30,8 @@ pub const PATH_MAX: usize = 4096;
 pub(crate) const PATH_BUF: usize = LAYER_PATH_MAX;
 #[cfg(not(stafeto))]
 pub(crate) const PATH_BUF: usize = PATH_MAX;
-/// stafeto: the longest path the layer takes with its terminator
-/// (`proto_fs::MAX_PATH` and one), which `pathconf(_PC_PATH_MAX)` says.
+/// stafeto: the longest path the services take with its terminator
+/// (`proto_fs::MAX_PATH` and one); the library resolves a longer pathname in pieces.
 #[cfg(stafeto)]
 pub(crate) const LAYER_PATH_MAX: usize = 512;
 /// Maximum length of the arguments of the exec functions with the
