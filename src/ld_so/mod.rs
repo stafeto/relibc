@@ -128,6 +128,17 @@ fn static_init(
         }
 
         if p_type == elf::PT_TLS {
+            // The thread pointer sits `max(16, p_align)` below the block, which
+            // starts on a page: any alignment up to the page size is kept, and
+            // a header lld could not have placed ends the start.
+            if p_align > 4096
+                || (p_align > 1 && !p_align.is_power_of_two())
+                || (p_align > 1 && p_vaddr % p_align != 0)
+            {
+                Sys::exit(125);
+            }
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            tcb::set_tls_gap(p_align);
             let valign = if p_align > 0 {
                 p_memsz.div_ceil(p_align) * p_align
             } else {

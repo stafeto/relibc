@@ -142,6 +142,9 @@ math_libm = []
 no_trace = ["log/release_max_level_debug"]
 # for very verbose activity beyond trace level
 trace_tls = []
+# Deliberate break of stafeto's tests: the gap between the thread pointer and
+# the executable's TLS block stays 16.
+break-tls-gap = []
 
 [profile.dev]
 panic = "abort"
