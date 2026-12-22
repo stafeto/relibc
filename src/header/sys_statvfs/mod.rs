@@ -8,7 +8,7 @@ use crate::{
     out::Out,
     platform::{
         Pal, Sys,
-        types::{c_char, c_int, c_ulong, fsblkcnt_t, fsfilcnt_t},
+        types::{c_char, c_int, c_uint, c_ulong, fsblkcnt_t, fsfilcnt_t},
     },
 };
 
@@ -32,7 +32,7 @@ pub struct statvfs {
     pub f_flag: c_ulong,
     pub f_namemax: c_ulong,
     /// musl's `f_type` and the room after it (112 bytes in all).
-    pub f_type: c_int,
+    pub f_type: c_uint,
     pub __reserved: [c_int; 5],
 }
 

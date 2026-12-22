@@ -21,8 +21,8 @@ struct utmpx {
         short __e_termination;
         short __e_exit;
     } ut_exit;
-    int __ut_pad2;
     int ut_session;
+    int __ut_pad2;
     struct {
         long tv_sec;
         long tv_usec;
