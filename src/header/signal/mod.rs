@@ -1063,3 +1063,16 @@ pub unsafe extern "C" fn str2sig(str: *const c_char, pnum: *mut c_int) -> c_int 
         None => -1,
     }
 }
+
+/// The first real-time signal, as a call (musl's `SIGRTMIN` expands to it, and the
+/// libc crate for musl calls it).
+#[unsafe(no_mangle)]
+pub extern "C" fn __libc_current_sigrtmin() -> c_int {
+    SIGRTMIN as c_int
+}
+
+/// The last real-time signal (see `__libc_current_sigrtmin`).
+#[unsafe(no_mangle)]
+pub extern "C" fn __libc_current_sigrtmax() -> c_int {
+    SIGRTMAX as c_int
+}

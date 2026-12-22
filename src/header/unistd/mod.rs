@@ -1685,3 +1685,45 @@ pub unsafe extern "C" fn write(fildes: c_int, buf: *const c_void, nbyte: size_t)
 pub extern "C" fn gethostid() -> c_long {
     0
 }
+
+/// Non-POSIX (Linux). stafeto has no kernel copy: the call fails with ENOSYS, and Rust's std
+/// (the libc crate links the name) falls back to reading and writing.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sendfile(
+    _out_fd: c_int,
+    _in_fd: c_int,
+    _offset: *mut off_t,
+    _count: size_t,
+) -> ssize_t {
+    platform::ERRNO.set(crate::header::errno::ENOSYS);
+    -1
+}
+
+/// Non-POSIX (Linux). Fails with ENOSYS (see `sendfile`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn splice(
+    _fd_in: c_int,
+    _off_in: *mut off_t,
+    _fd_out: c_int,
+    _off_out: *mut off_t,
+    _len: size_t,
+    _flags: c_uint,
+) -> ssize_t {
+    platform::ERRNO.set(crate::header::errno::ENOSYS);
+    -1
+}
+
+/// Non-POSIX (Linux). Fails with ENOSYS (see `sendfile`): `std::fs::copy` then copies by
+/// reading and writing.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn copy_file_range(
+    _fd_in: c_int,
+    _off_in: *mut off_t,
+    _fd_out: c_int,
+    _off_out: *mut off_t,
+    _len: size_t,
+    _flags: c_uint,
+) -> ssize_t {
+    platform::ERRNO.set(crate::header::errno::ENOSYS);
+    -1
+}

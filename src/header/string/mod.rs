@@ -730,3 +730,10 @@ pub unsafe extern "C" fn strxfrm_l(
 pub unsafe extern "C" fn strxfrm(s1: *mut c_char, s2: *const c_char, n: size_t) -> size_t {
     unsafe { strxfrm_l(s1, s2, n, THREAD_LOCALE as locale_t) }
 }
+
+/// The XSI form of `strerror_r` under the name musl and glibc give it, which
+/// Rust's std and the libc crate link.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __xpg_strerror_r(errnum: c_int, buf: *mut c_char, buflen: size_t) -> c_int {
+    unsafe { strerror_r(errnum, buf, buflen) }
+}

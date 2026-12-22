@@ -9,7 +9,7 @@ use crate::{
     error::Errno,
     header::{sched::sched_param, time::timespec},
     platform::types::{
-        c_int, c_uchar, c_uint, c_void, clockid_t, pthread_attr_t, pthread_barrier_t,
+        c_char, c_int, c_uchar, c_uint, c_void, clockid_t, pthread_attr_t, pthread_barrier_t,
         pthread_barrierattr_t, pthread_key_t, pthread_mutex_t, pthread_mutexattr_t, pthread_once_t,
         pthread_rwlock_t, pthread_rwlockattr_t, pthread_t, size_t,
     },
@@ -447,4 +447,21 @@ pub(crate) unsafe fn run_destructor_stack() {
     }
 
     unsafe { crate::cxa::__cxa_thread_finalize() };
+}
+
+/// Non-POSIX (GNU). stafeto keeps no thread names: the call fails with ENOSYS, which Rust's
+/// `thread::Builder::name` ignores.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pthread_setname_np(_thread: pthread_t, _name: *const c_char) -> c_int {
+    crate::header::errno::ENOSYS
+}
+
+/// Non-POSIX (GNU). Fails with ENOSYS (see `pthread_setname_np`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pthread_getname_np(
+    _thread: pthread_t,
+    _name: *mut c_char,
+    _len: size_t,
+) -> c_int {
+    crate::header::errno::ENOSYS
 }
