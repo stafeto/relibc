@@ -28,7 +28,7 @@ pub(super) fn record(masters: usize, align: usize) {
 mod layout;
 pub use layout::Descriptor;
 use layout::Layout;
-pub(super) use layout::module_offsets;
+pub(crate) use layout::module_offsets;
 
 static mut DESCRIPTOR: Descriptor = Descriptor {
     version: 1,

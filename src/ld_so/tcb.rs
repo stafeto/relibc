@@ -42,6 +42,15 @@ pub(super) fn set_tls_region_at_tp() {
     TLS_GAP.store(0, Ordering::Relaxed);
 }
 
+/// Where the block of master `index` of `count` starts in the TLS region
+/// (AArch64). The p_vaddr of a sole first master is ignored (experimentally
+/// determined). With two static templates on stafeto the region starts at the
+/// thread pointer and each `offset` counts from there.
+fn aarch64_start(index: usize, count: usize, master: &Master) -> usize {
+    let single = !cfg!(stafeto) || count == 1;
+    if index == 0 && single { 0 } else { master.offset }
+}
+
 #[repr(C)]
 #[derive(Debug, Clone)]
 pub struct Master {
@@ -225,10 +234,7 @@ impl Tcb {
                     // x86{_64} TLS layout is backwards
                     self.tls_len - master.offset..self.tls_len - master.offset + master.image_size
                 } else if cfg!(target_arch = "aarch64") {
-                    // AArch64 p_vaddr is ignored for first master, this is experimentally
-                    // determined. With two static templates on stafeto both offsets count.
-                    let single = !cfg!(stafeto) || masters.len() == 1;
-                    let start = if master_idx == 0 && single { 0 } else { master.offset };
+                    let start = aarch64_start(master_idx, masters.len(), master);
                     start..start + master.image_size
                 } else {
                     master.offset..master.offset + master.image_size
@@ -299,8 +305,7 @@ impl Tcb {
                         // x86{_64} TLS layout is backwards
                         self.tls_len - master.offset
                     } else if cfg!(target_arch = "aarch64") {
-                        // AArch64 p_vaddr is ignored for first master
-                        if i == 0 { 0 } else { master.offset }
+                        aarch64_start(i, masters.len(), master)
                     } else {
                         master.offset
                     };

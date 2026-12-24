@@ -41,6 +41,14 @@ const NO_MASTER: Master = Master {
 /// after it the shared C library's.
 static mut STATIC_TCB_MASTERS: [Master; 2] = [NO_MASTER; 2];
 
+/// The mark of a shared C library that lays out two static templates.
+/// stafeto's loader gives a program's `PT_TLS` to a libc.so that exports this
+/// name, and refuses the program otherwise: an older library would start it
+/// with wrong initial values.
+#[cfg(stafeto)]
+#[unsafe(no_mangle)]
+pub static __stafeto_static_tls_two: u8 = 1;
+
 #[inline(never)]
 fn static_init(
     sp: &'static Stack,
