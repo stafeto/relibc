@@ -76,6 +76,15 @@ static mut RNG: Option<XorShiftRng> = None;
 // TODO: This could be const fn, but the trait system won't allow that.
 static RNG_SAMPLER: Once<Uniform<c_int>> = Once::new();
 
+/// The generator of `rand` for `seed`: each of its four words is the seed.
+fn seeded_rng(seed: c_uint) -> XorShiftRng {
+    let mut bytes = [0; 16];
+    for word in bytes.chunks_exact_mut(4) {
+        word.copy_from_slice(&seed.to_le_bytes());
+    }
+    XorShiftRng::from_seed(bytes)
+}
+
 fn rng_sampler() -> &'static Uniform<c_int> {
     RNG_SAMPLER.call_once(|| Uniform::new_inclusive(0, RAND_MAX).expect("within bounds"))
 }
@@ -1308,7 +1317,8 @@ pub unsafe extern "C" fn rand() -> c_int {
         match RNG {
             Some(ref mut rng) => rng_sampler().sample(rng),
             None => {
-                let mut rng = XorShiftRng::from_seed([1; 16]);
+                // Before any srand the sequence is that of srand(1).
+                let mut rng = seeded_rng(1);
                 let ret = rng_sampler().sample(&mut rng);
                 RNG = Some(rng);
                 ret
@@ -1543,7 +1553,7 @@ pub unsafe extern "C" fn setstate(state: *mut c_char) -> *mut c_char {
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/rand.html>.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn srand(seed: c_uint) {
-    unsafe { RNG = Some(XorShiftRng::from_seed([seed as u8; 16])) };
+    unsafe { RNG = Some(seeded_rng(seed)) };
 }
 
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/drand48.html>.
