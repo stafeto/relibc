@@ -16,7 +16,11 @@ const _: () = {
 static READY: AtomicBool = AtomicBool::new(false);
 static TLS_ALIGN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(1);
 
-pub(super) fn record_align(align: usize) {
+/// The static templates `static_init` filled, and the alignment of the first.
+static MASTERS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(1);
+
+pub(super) fn record(masters: usize, align: usize) {
+    MASTERS.store(masters, Ordering::Relaxed);
     TLS_ALIGN.store(align.max(1), Ordering::Relaxed);
 }
 
@@ -24,6 +28,7 @@ pub(super) fn record_align(align: usize) {
 mod layout;
 pub use layout::Descriptor;
 use layout::Layout;
+pub(crate) use layout::module_offsets;
 
 static mut DESCRIPTOR: Descriptor = Descriptor {
     version: 1,
@@ -33,6 +38,10 @@ static mut DESCRIPTOR: Descriptor = Descriptor {
     tls_align: 1,
     tcb_len: mem::size_of::<Tcb>(),
     tcb_align: mem::align_of::<Tcb>(),
+    second_image: ptr::null(),
+    second_image_len: 0,
+    second_len: 0,
+    second_offset: 0,
 };
 
 /// Publish the immutable static image once, before stafeto_init.
@@ -48,30 +57,40 @@ pub(crate) unsafe fn publish() {
     if !tcb.linker_ptr.is_null() {
         return;
     }
-    let master = unsafe { &*ptr::addr_of!(super::STATIC_TCB_MASTER) };
-    // static_init has already validated and copied this executable image.
+    let masters = unsafe { &*ptr::addr_of!(super::STATIC_TCB_MASTERS) };
+    // static_init has already validated and copied these images.
     unsafe {
-        DESCRIPTOR.image = master.ptr;
-        DESCRIPTOR.image_len = master.image_size;
-        DESCRIPTOR.tls_len = master.segment_size;
+        DESCRIPTOR.image = masters[0].ptr;
+        DESCRIPTOR.image_len = masters[0].image_size;
+        DESCRIPTOR.tls_len = masters[0].segment_size;
         DESCRIPTOR.tls_align = TLS_ALIGN.load(Ordering::Relaxed);
+        if MASTERS.load(Ordering::Relaxed) == 2 {
+            DESCRIPTOR.second_image = masters[1].ptr;
+            DESCRIPTOR.second_image_len = masters[1].image_size;
+            DESCRIPTOR.second_len = masters[1].segment_size;
+            DESCRIPTOR.second_offset = masters[1].offset;
+        }
     }
     READY.store(true, Ordering::Release);
 }
 
-/// The static master has process lifetime, also for pthread children of native callers.
-pub(crate) fn static_master() -> Option<*mut Master> {
-    READY
-        .load(Ordering::Acquire)
-        .then_some(ptr::addr_of_mut!(super::STATIC_TCB_MASTER))
+/// The static masters have process lifetime, also for pthread children of native callers:
+/// the first of them and the bytes of all.
+pub(crate) fn static_masters() -> Option<(*mut Master, usize)> {
+    READY.load(Ordering::Acquire).then(|| {
+        (
+            ptr::addr_of_mut!(super::STATIC_TCB_MASTERS).cast::<Master>(),
+            MASTERS.load(Ordering::Relaxed) * mem::size_of::<Master>(),
+        )
+    })
 }
 
 /// Static children borrow the immutable process master through their own lifetime.
 pub(crate) fn child_masters(current: &Tcb) -> (*mut Master, usize) {
     if current.linker_ptr.is_null()
-        && let Some(master) = static_master()
+        && let Some(masters) = static_masters()
     {
-        (master, mem::size_of::<Master>())
+        masters
     } else {
         (current.masters_ptr, current.masters_len)
     }
@@ -162,22 +181,40 @@ pub unsafe extern "C" fn relibc_stafeto_native_tcb_v1(
             .get()
             .write(crate::pthread::OsTid { thread_id: id });
         let master = page.add(l.master).cast::<Master>();
+        let dtv = page.add(l.dtv).cast::<*mut u8>();
+        let two = d.second_len != 0;
         ptr::write(
             master,
             Master {
                 ptr: d.image,
                 image_size: d.image_len,
                 segment_size: d.tls_len,
-                offset: d.tls_len,
+                offset: if two { l.tls - l.tp } else { d.tls_len },
             },
         );
-        (*tcb).masters_ptr = master;
-        (*tcb).masters_len = mem::size_of::<Master>();
-        (*tcb).num_copied_masters = 1;
-        let dtv = page.add(l.dtv).cast::<*mut u8>();
         ptr::write(dtv, tls);
+        if two {
+            let second = page.add(l.tp + d.second_offset);
+            if d.second_image_len != 0 {
+                ptr::copy_nonoverlapping(d.second_image, second, d.second_image_len);
+            }
+            ptr::write(
+                master.add(1),
+                Master {
+                    ptr: d.second_image,
+                    image_size: d.second_image_len,
+                    segment_size: d.second_len,
+                    offset: d.second_offset,
+                },
+            );
+            ptr::write(dtv.add(1), second);
+        }
+        let count = if two { 2 } else { 1 };
+        (*tcb).masters_ptr = master;
+        (*tcb).masters_len = count * mem::size_of::<Master>();
+        (*tcb).num_copied_masters = count;
         (*tcb).dtv_ptr = dtv;
-        (*tcb).dtv_len = 1;
+        (*tcb).dtv_len = count;
         ptr::write(page.add(l.tp).cast::<usize>(), tcb as usize);
         ptr::write(out, page.add(l.tp) as usize);
         ptr::write(
@@ -207,8 +244,12 @@ mod tests {
                 tls_align: 8,
                 tcb_len: mem::size_of::<Tcb>(),
                 tcb_align: mem::align_of::<Tcb>(),
+                second_image: ptr::null(),
+                second_image_len: 0,
+                second_len: 0,
+                second_offset: 0,
             };
-            super::super::STATIC_TCB_MASTER = Master {
+            super::super::STATIC_TCB_MASTERS[0] = Master {
                 ptr: image.as_ptr(),
                 image_size: 32,
                 segment_size: 84,

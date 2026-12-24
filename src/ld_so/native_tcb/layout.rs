@@ -11,6 +11,13 @@ pub struct Descriptor {
     pub tls_align: usize,
     pub tcb_len: usize,
     pub tcb_align: usize,
+    /// The second template (libc.so's, of a dynamically linked program with a
+    /// `PT_TLS`): its image, the bytes of it, the bytes of the block (0 for
+    /// none) and the block's offset from the thread pointer.
+    pub second_image: *const u8,
+    pub second_image_len: usize,
+    pub second_len: usize,
+    pub second_offset: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,6 +40,23 @@ fn align(value: usize, alignment: usize) -> Option<usize> {
         .map(|v| v & !(alignment - 1))
 }
 
+/// Where the two static templates of a dynamically linked program lie from the
+/// thread pointer, and where the second ends (AArch64, variant 1): the first at
+/// `max(16, first_align)`, as lld resolves the program's local-exec accesses,
+/// and the second at the next multiple of its own alignment. The loader's
+/// relocations use the same rule (stafeto's `dynlink`). None for an alignment
+/// that is no power of two, or a sum that wraps.
+pub(crate) fn module_offsets(
+    first_len: usize,
+    first_align: usize,
+    second_len: usize,
+    second_align: usize,
+) -> Option<(usize, usize, usize)> {
+    let first = align(16, first_align.max(1))?;
+    let second = align(first.checked_add(first_len)?, second_align.max(1))?;
+    Some((first, second, second.checked_add(second_len)?))
+}
+
 pub(super) fn checked(d: &Descriptor, length: usize) -> Option<Layout> {
     if d.version != 1 || d.image_len > d.tls_len || (d.image_len != 0 && d.image.is_null()) {
         return None;
@@ -44,10 +68,22 @@ pub(super) fn checked(d: &Descriptor, length: usize) -> Option<Layout> {
     }
     let gap = d.tls_align.max(16);
     let tls = align(gap, gap)?;
-    let tcb = align(tls.checked_add(d.tls_len)?, d.tcb_align)?;
+    let mut blocks = tls.checked_add(d.tls_len)?;
+    if d.second_len != 0 {
+        if d.second_image_len > d.second_len
+            || (d.second_image_len != 0 && d.second_image.is_null())
+            || d.second_offset < blocks
+        {
+            return None;
+        }
+        blocks = d.second_offset.checked_add(d.second_len)?;
+    }
+    let tcb = align(blocks, d.tcb_align)?;
     let master = align(tcb.checked_add(d.tcb_len)?, 8)?;
-    let dtv = align(master.checked_add(32)?, 8)?;
-    let end = dtv.checked_add(8)?;
+    // Two masters and two DTV entries with two templates.
+    let count = if d.second_len != 0 { 2 } else { 1 };
+    let dtv = align(master.checked_add(32 * count)?, 8)?;
+    let end = dtv.checked_add(8 * count)?;
     (end <= length).then_some(Layout {
         tp: tls - gap,
         tls,
@@ -71,7 +107,51 @@ mod tests {
             tls_align: 8,
             tcb_len: 384,
             tcb_align: 16,
+            second_image: core::ptr::null(),
+            second_image_len: 0,
+            second_len: 0,
+            second_offset: 0,
         }
+    }
+    #[test]
+    fn the_second_template_follows_the_first() {
+        // (first length and alignment, second length and alignment, offsets and end)
+        for (first_len, first_align, second_len, second_align, want) in [
+            (0, 1, 8, 8, (16, 16, 24)),
+            (84, 8, 40, 16, (16, 112, 152)),
+            (4, 64, 40, 8, (64, 72, 112)),
+            (4, 8, 40, 64, (16, 64, 104)),
+            (4096, 4096, 8, 8, (4096, 8192, 8200)),
+        ] {
+            assert_eq!(
+                module_offsets(first_len, first_align, second_len, second_align),
+                Some(want)
+            );
+        }
+        assert_eq!(module_offsets(usize::MAX - 8, 8, 8, 8), None);
+        assert_eq!(module_offsets(8, 8, usize::MAX, 8), None);
+        assert_eq!(module_offsets(8, 3, 8, 8), None);
+        assert_eq!(module_offsets(8, 8, 8, 24), None);
+    }
+    #[test]
+    fn a_native_page_holds_both_templates() {
+        let mut d = descriptor();
+        d.second_image = 1usize as *const u8;
+        d.second_image_len = 8;
+        d.second_len = 40;
+        d.second_offset = 112;
+        let l = checked(&d, 4096).unwrap();
+        assert_eq!((l.tp, l.tls, l.tcb), (0, 16, 160));
+        assert!(l.dtv >= l.master + 64 && l.end >= l.dtv + 16);
+        // The second block overlaps the first, or its image is larger.
+        d.second_offset = 96;
+        assert!(checked(&d, 4096).is_none());
+        d.second_offset = 112;
+        d.second_image_len = 41;
+        assert!(checked(&d, 4096).is_none());
+        d.second_image_len = 8;
+        d.second_len = 4096;
+        assert!(checked(&d, 4096).is_none());
     }
     #[test]
     fn errno_and_resident_regions_are_disjoint() {
