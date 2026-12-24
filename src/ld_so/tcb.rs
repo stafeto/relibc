@@ -34,6 +34,14 @@ pub(super) fn set_tls_gap(align: usize) {
     }
 }
 
+/// The TLS region begins at the thread pointer: the offsets of its blocks are
+/// offsets from the thread pointer, and the pointer to the TCB lies in the
+/// region's first 16 bytes (a stafeto program with two templates).
+#[cfg(all(target_os = "linux", target_arch = "aarch64", stafeto))]
+pub(super) fn set_tls_region_at_tp() {
+    TLS_GAP.store(0, Ordering::Relaxed);
+}
+
 #[repr(C)]
 #[derive(Debug, Clone)]
 pub struct Master {
@@ -217,8 +225,10 @@ impl Tcb {
                     // x86{_64} TLS layout is backwards
                     self.tls_len - master.offset..self.tls_len - master.offset + master.image_size
                 } else if cfg!(target_arch = "aarch64") {
-                    // AArch64 p_vaddr is ignored for first master, this is experimentally determined
-                    let start = if master_idx == 0 { 0 } else { master.offset };
+                    // AArch64 p_vaddr is ignored for first master, this is experimentally
+                    // determined. With two static templates on stafeto both offsets count.
+                    let single = !cfg!(stafeto) || masters.len() == 1;
+                    let start = if master_idx == 0 && single { 0 } else { master.offset };
                     start..start + master.image_size
                 } else {
                     master.offset..master.offset + master.image_size
