@@ -60,6 +60,16 @@ impl InnerRwLock {
         };
         Ok(relative)
     }
+    /// What a wait that timed out does next: a deadline of the calendar that is not reached
+    /// yet is converted again (ETIMEDOUT once it is), any other has passed.
+    fn translate_again(
+        deadline: Option<(&timespec, i32)>,
+    ) -> Result<Option<timespec>, Errno> {
+        match deadline {
+            Some((_, CLOCK_REALTIME)) => Self::translate_timeout(deadline),
+            _ => Err(Errno(ETIMEDOUT)),
+        }
+    }
     pub fn acquire_write_lock(
         &self,
         deadline: Option<(&timespec, clockid_t)>,
@@ -77,7 +87,7 @@ impl InnerRwLock {
             self.writer.store(me, Ordering::Relaxed);
             return Ok(());
         }
-        let relative = Self::translate_timeout(deadline)?;
+        let mut relative = Self::translate_timeout(deadline)?;
         let kind = self.state.load(Ordering::Relaxed) & PREFER_WR;
         let mut waiting_wr = self.state.load(Ordering::Relaxed) & WAITING_WR;
 
@@ -105,7 +115,7 @@ impl InnerRwLock {
                         if crate::sync::futex_wait(&self.state, expected, relative.as_ref())
                             == super::FutexWaitResult::TimedOut
                         {
-                            return Err(Errno(ETIMEDOUT));
+                            relative = Self::translate_again(deadline)?;
                         }
                     } else {
                         // We must avoid blocking indefinitely in our `futex_wait()`, in this case
@@ -125,12 +135,12 @@ impl InnerRwLock {
         if self.try_acquire_read_lock().is_ok() {
             return Ok(());
         }
-        let relative = Self::translate_timeout(deadline)?;
+        let mut relative = Self::translate_timeout(deadline)?;
         while let Err(old) = self.try_acquire_read_lock() {
             if crate::sync::futex_wait(&self.state, old, relative.as_ref())
                 == super::FutexWaitResult::TimedOut
             {
-                return Err(Errno(ETIMEDOUT));
+                relative = Self::translate_again(deadline)?;
             }
         }
 

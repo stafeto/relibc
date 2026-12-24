@@ -24,6 +24,7 @@ use crate::{
         sys_stat::{S_IFIFO, stat},
         sys_statvfs::statvfs,
         sys_time::timezone,
+        sys_timex::timex,
         sys_uio::iovec,
         sys_utsname::utsname,
         time::{itimerspec, timespec},
@@ -240,6 +241,8 @@ unsafe extern "C" {
     fn stafeto_ttyname(fd: c_int, buf: *mut u8, len: usize) -> isize;
     fn stafeto_chdir(path: *const c_char) -> c_int;
     fn stafeto_clock_settime(clock: clockid_t, time: *const timespec) -> c_int;
+    /// TIME_OK or TIME_ERROR, or a negated errno.
+    fn stafeto_clock_adjtime(clock: clockid_t, tx: *mut timex) -> c_int;
     fn stafeto_dup(fd: c_int) -> c_int;
     fn stafeto_dup2(fd: c_int, target: c_int) -> c_int;
     /// dup3 with O_CLOEXEC and O_CLOFORK in `flags`.
@@ -599,6 +602,15 @@ unsafe extern "C" {
         old: *mut itimerspec,
     ) -> c_int;
     fn stafeto_timerfd_gettime(fd: c_int, out: *mut itimerspec) -> c_int;
+}
+
+/// clock_adjtime(2) over the layer: the state of the clock, or the errno the layer gave.
+///
+/// # Safety
+/// `tx` is null or writable.
+pub(crate) unsafe fn clock_adjtime(clock: clockid_t, tx: *mut timex) -> Result<c_int> {
+    // SAFETY: the caller's promise.
+    ret(unsafe { stafeto_clock_adjtime(clock, tx) } as isize).map(|state| state as c_int)
 }
 
 /// timerfd_create(2) over the layer: the descriptor, or the errno the layer gave.

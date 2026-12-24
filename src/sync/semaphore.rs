@@ -5,7 +5,10 @@ use crate::{
     error::{Errno, Result},
     header::{
         errno,
-        time::{CLOCK_MONOTONIC, CLOCK_REALTIME, timespec, timespec_realtime_to_monotonic},
+        time::{
+            CLOCK_MONOTONIC, CLOCK_REALTIME, realtime_reached, timespec,
+            timespec_realtime_to_monotonic,
+        },
     },
     platform::{
         Pal, Sys,
@@ -116,6 +119,13 @@ impl Semaphore {
                 self.waiters.fetch_sub(1, Ordering::SeqCst);
                 if let Err(error) = Self::waited(result) {
                     self.pass_on();
+                    // The calendar is behind the wait: wait for the rest.
+                    if error.0 == errno::ETIMEDOUT
+                        && clock_id == CLOCK_REALTIME
+                        && !realtime_reached(timeout)
+                    {
+                        continue;
+                    }
                     return Err(error);
                 }
             } else {

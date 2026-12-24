@@ -182,6 +182,7 @@ pub mod sys_time;
 #[deprecated]
 pub mod sys_timeb;
 pub mod sys_timerfd;
+pub mod sys_timex;
 // stafeto: times() for ash's builtin (elapsed time, no CPU accounting).
 pub mod arch_aarch64_user;
 pub mod arch_riscv64_user;

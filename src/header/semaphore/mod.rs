@@ -387,11 +387,24 @@ fn named_timed(id: u64, clock: clockid_t, abstime: *const timespec) -> c_int {
         platform::ERRNO.set(errno::EINVAL);
         return -1;
     }
-    match ipc::deadline(unsafe { &*abstime }, clock) {
-        Ok(deadline) => named_wait(id, 0, deadline),
-        Err(e) => {
-            platform::ERRNO.set(e);
-            -1
+    // SAFETY: not null, and the caller's promise.
+    let abstime = unsafe { &*abstime };
+    loop {
+        let deadline = match ipc::deadline(abstime, clock) {
+            Ok(deadline) => deadline,
+            Err(e) => {
+                platform::ERRNO.set(e);
+                return -1;
+            }
+        };
+        let waited = named_wait(id, 0, deadline);
+        // The calendar is behind the wait: wait for the rest.
+        if waited == 0
+            || platform::ERRNO.get() != errno::ETIMEDOUT
+            || clock != time::CLOCK_REALTIME
+            || time::realtime_reached(abstime)
+        {
+            return waited;
         }
     }
 }

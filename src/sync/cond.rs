@@ -5,7 +5,10 @@ use crate::{
     header::{
         errno::{EINVAL, ETIMEDOUT},
         pthread::{PTHREAD_PROCESS_PRIVATE, RlctMutex},
-        time::{CLOCK_MONOTONIC, CLOCK_REALTIME, timespec, timespec_realtime_to_monotonic},
+        time::{
+            CLOCK_MONOTONIC, CLOCK_REALTIME, realtime_reached, timespec,
+            timespec_realtime_to_monotonic,
+        },
     },
     platform::types::clockid_t,
 };
@@ -110,7 +113,14 @@ impl Cond {
             _ => return Err(Errno(EINVAL)),
         };
 
-        self.wait_inner(mutex, Some(&relative))
+        match self.wait_inner(mutex, Some(&relative)) {
+            // The calendar is behind the wait: a spurious wake, which the caller's loop
+            // turns into a wait for the rest.
+            Err(Errno(ETIMEDOUT)) if clock_id == CLOCK_REALTIME && !realtime_reached(timeout) => {
+                Ok(())
+            }
+            waited => waited,
+        }
     }
     pub fn timedwait(&self, mutex: &RlctMutex, timeout: &timespec) -> Result<(), Errno> {
         let clock = if self.cur.load(Ordering::Relaxed) & MONOTONIC != 0 {
