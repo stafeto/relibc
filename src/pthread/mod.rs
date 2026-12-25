@@ -6,6 +6,7 @@ use core::{
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
+#[cfg(not(stafeto))]
 use alloc::collections::BTreeMap;
 #[cfg(target_os = "redox")]
 use redox_rt::{
@@ -826,10 +827,57 @@ pub fn get_sched_param(thread: &Pthread) -> Result<(c_int, sched_param), Errno> 
 
 // TODO: Hash map?
 // TODO: RwLock to improve perf?
-static OS_TID_TO_PTHREAD: Mutex<BTreeMap<OsTid, ForceSendSync<*mut Tcb>>> =
-    Mutex::new(BTreeMap::new());
+static OS_TID_TO_PTHREAD: Mutex<ThreadTable> = Mutex::new(ThreadTable::new());
 
+#[cfg(not(stafeto))]
 type ThreadTable = BTreeMap<OsTid, ForceSendSync<*mut Tcb>>;
+
+/// The places of the table on stafeto, twice the 64 the layer has for the
+/// threads of a process: a thread gets its place there before its entry
+/// (a start without one is EAGAIN) and gives it up after the entry goes, so
+/// an entry always finds a place here.
+#[cfg(stafeto)]
+const TABLE_PLACES: usize = 128;
+
+/// The table of threads on stafeto, with places of its own: nothing done
+/// under it takes the allocator's lock. Its holder stands in a section,
+/// where the stop of the other threads waits for it, and a thread that
+/// stop already holds may hold the allocator's lock.
+#[cfg(stafeto)]
+struct ThreadTable([Option<(OsTid, ForceSendSync<*mut Tcb>)>; TABLE_PLACES]);
+
+#[cfg(stafeto)]
+impl ThreadTable {
+    const fn new() -> Self {
+        ThreadTable([None; TABLE_PLACES])
+    }
+
+    fn insert(&mut self, tid: OsTid, tcb: ForceSendSync<*mut Tcb>) {
+        self.remove(&tid);
+        let free = self.0.iter_mut().find(|place| place.is_none());
+        *free.expect("relibc: the table of threads has no free place") = Some((tid, tcb));
+    }
+
+    fn remove(&mut self, tid: &OsTid) {
+        for place in &mut self.0 {
+            if place.as_ref().is_some_and(|(own, _)| own == tid) {
+                *place = None;
+            }
+        }
+    }
+
+    fn values(&self) -> impl Iterator<Item = &ForceSendSync<*mut Tcb>> {
+        self.0.iter().flatten().map(|(_, tcb)| tcb)
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(&OsTid, &mut ForceSendSync<*mut Tcb>) -> bool) {
+        for place in &mut self.0 {
+            if place.as_mut().is_some_and(|(tid, tcb)| !keep(tid, tcb)) {
+                *place = None;
+            }
+        }
+    }
+}
 
 /// The table of threads taken for a stretch of work. On stafeto the holder
 /// runs in a section at the process's ceiling (the lock cannot inherit a

@@ -526,11 +526,17 @@ extern "C" fn fork_prepare() {
     crate::header::stdio::fork_prepare();
     crate::header::pthread::tls::fork_lock();
     crate::header::time::fork_lock();
-    crate::pthread::fork_lock();
     // The list of the functions of exit comes before the allocator: its
     // registrations allocate under its lock.
     crate::cxa::fork_lock();
     crate::platform::fork_lock_allocator();
+    // The table of threads comes last: its lock is held in a section, which
+    // the stop of the other threads (another thread's exec) waits for, and
+    // the stop parks the holder of a lock that stands outside one. A thread
+    // in a section waits for no such lock: the list and the allocator are
+    // taken before the section, and nothing under the table takes them. No
+    // holder of a section takes one of the locks above either.
+    crate::pthread::fork_lock();
 }
 
 /// fork's parent handler: the locks of `fork_prepare` go, last first.
