@@ -182,7 +182,7 @@ fn stafeto_option(name: c_int) -> Option<c_long> {
         _SC_MQ_OPEN_MAX => 20,
         _SC_MQ_PRIO_MAX => 32768,
         _SC_SEM_NSEMS_MAX => 256,
-        _SC_SEM_VALUE_MAX => 32767,
+        _SC_SEM_VALUE_MAX => crate::header::semaphore::SEM_VALUE_MAX as c_long,
         // A lowered process limit constrains allocation; infinity does not
         // enlarge the layer's physical descriptor table of 1 024 numbers.
         _SC_OPEN_MAX => {
@@ -225,10 +225,15 @@ pub(super) fn sysconf_impl(name: c_int) -> c_long {
     // Values from musl which we can assume is correct.
     match name {
         _SC_CLK_TCK => 100,
+        // stafeto: what the layer takes (the same as the header).
         #[cfg(stafeto)]
-        _SC_ARG_MAX => ARG_MAX as c_long,
+        _SC_ARG_MAX => crate::header::limits::LAYER_ARG_MAX as c_long,
         // TODO: getrlimit
         _SC_CHILD_MAX => -1,
+        // stafeto: the process record holds 32 groups (the same as the header).
+        #[cfg(stafeto)]
+        _SC_NGROUPS_MAX => crate::header::limits::LAYER_NGROUPS_MAX as c_long,
+        #[cfg(not(stafeto))]
         _SC_NGROUPS_MAX => {
             c_long::try_from(NGROUPS_MAX).expect("constant value within c_long::MAX")
         }
@@ -425,8 +430,21 @@ pub(super) fn sysconf_impl(name: c_int) -> c_long {
         _SC_XOPEN_STREAMS => 0,
         _SC_THREAD_ROBUST_PRIO_INHERIT => -1,
         _SC_THREAD_ROBUST_PRIO_PROTECT => -1,
-        // TODO: Working getauxval
+        // AT_MINSIGSTKSZ (51) is the delivery allowance of the running layer, which both start
+        // paths publish; a vector without it (a start by other means) gets the same 16384.
+        #[cfg(stafeto)]
+        _SC_MINSIGSTKSZ => {
+            // getauxval sets errno for a missing entry; sysconf leaves it as it was.
+            let saved = crate::platform::ERRNO.get();
+            let value = crate::header::sys_auxv::getauxval(51);
+            crate::platform::ERRNO.set(saved);
+            if value == 0 { 16384 } else { value as c_long }
+        }
+        #[cfg(stafeto)]
+        _SC_SIGSTKSZ => 49152,
+        #[cfg(not(stafeto))]
         _SC_MINSIGSTKSZ => -1,
+        #[cfg(not(stafeto))]
         _SC_SIGSTKSZ => -1,
         _ => {
             platform::ERRNO.set(errno::EINVAL);

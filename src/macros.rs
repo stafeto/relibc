@@ -141,99 +141,45 @@ macro_rules! skipws {
 macro_rules! wcsto_impl {
     ($type:ident, $ws:expr, $endptr:expr, $base:expr) => {{
         use $crate::c_str::WStr;
-        let mut endptr: Option<&mut *mut wchar_t> = $endptr;
-        let mut ws = $ws;
-        ws = ws.trim_start_whitespace();
-
-        let mut set_endptr = |ws: WStr| {
-            if let Some(ref mut end) = endptr {
-                // This is stupid, but apparently strto* functions want
-                // const input but mut output, yet the man page says
-                // "stores the address of the first invalid character in *endptr"
-                // so obviously it doesn't want us to clone it.
-                **end = ws.as_ptr().cast_mut();
-            }
-        };
-
-        let has_minus = if let Some((sign, rest)) = ws.split_first_char() {
-            match sign {
-                '-' => {
-                    ws = rest;
-                    true
-                }
-                '+' => {
-                    ws = rest;
-                    false
-                }
-                _ => false,
-            }
-        } else {
-            false
-        };
-
+        let ws: WStr = $ws;
+        let endptr: Option<&mut *mut wchar_t> = $endptr;
+        let parsed = $crate::header::wchar::wcsto_parse(ws.as_ptr(), $base);
+        if let Some(end) = endptr {
+            *end = parsed.end.cast_mut();
+        }
+        if parsed.invalid_base {
+            platform::ERRNO.set(EINVAL);
+            return 0;
+        }
         let type_is_signed = $type::MIN != 0;
-
-        let mut base = $base;
-
-        if let Some((zero, rest)) = ws.split_first_char()
-            && zero == '0'
-            && (base == 0 || base == 16)
-            && let Some((hex, after)) = rest.split_first_char()
-            && (hex == 'x' || hex == 'X')
-        {
-            ws = after;
-            base = 16;
-        } else if let Some((zero, rest)) = ws.split_first_char()
-            && zero == '0'
-            && base == 0
-        {
-            ws = rest;
-            base = 8;
-        } else if base == 0 {
-            base = 10;
-        } else {
-            match base {
-                2..=36 => {}
-                _ => {
-                    platform::ERRNO.set(EINVAL);
-                    set_endptr(ws);
-                    return 0;
-                }
+        let max = $type::MAX as u64;
+        let magnitude = parsed.magnitude;
+        // The limits are those of musl's intscan: a signed type reaches
+        // MAX + 1 below zero; an unsigned type takes any magnitude that
+        // fits in 64 bits and negates it.
+        let (clamped, value) = if parsed.overflow {
+            (true, if type_is_signed && parsed.negative { $type::MIN } else { $type::MAX })
+        } else if type_is_signed {
+            if !parsed.negative && magnitude > max {
+                (true, $type::MAX)
+            } else if parsed.negative && magnitude > max + 1 {
+                (true, $type::MIN)
+            } else if parsed.negative {
+                (false, (magnitude as $type).wrapping_neg())
+            } else {
+                (false, magnitude as $type)
             }
+        } else if magnitude > max {
+            (true, $type::MAX)
+        } else if parsed.negative {
+            (false, (magnitude as $type).wrapping_neg())
+        } else {
+            (false, magnitude as $type)
+        };
+        if clamped {
+            platform::ERRNO.set(ERANGE);
         }
-
-        let mut result: $type = 0;
-        while let Some((first, rest)) = ws.split_first_char()
-            && let Some(digit) = first.to_digit(u32::try_from(base).expect("base within limits"))
-        {
-            let new = result
-                .checked_mul($type::try_from(base).expect("base within limits"))
-                .and_then(|result| {
-                    if has_minus && type_is_signed {
-                        result.checked_sub(
-                            $type::try_from(digit).expect("single digit never overflows"),
-                        )
-                    } else {
-                        result.checked_add(
-                            $type::try_from(digit).expect("single digit never overflows"),
-                        )
-                    }
-                });
-            result = match new {
-                Some(new) => new,
-                None => {
-                    platform::ERRNO.set(ERANGE);
-                    return !0;
-                }
-            };
-
-            ws = rest;
-        }
-        if has_minus && !type_is_signed {
-            result = $type::MAX - result + 1;
-        }
-        set_endptr(ws);
-        result
+        value
     }};
 }
 
@@ -333,157 +279,6 @@ macro_rules! strto_impl {
     }};
 }
 
-#[macro_export]
-macro_rules! strto_float_impl {
-    ($type:ident, $s:expr, $endptr:expr) => {{
-        use $crate::c_str::CStr;
-
-        let mut s = $s;
-        let original = s;
-        let mut endptr = $endptr;
-
-        s = s.trim_start_whitespace();
-
-        let mut result: $type = 0.0;
-        let mut exponent: Option<$type> = None;
-        let mut radix = 10;
-
-        let result_sign = if let Some(rest) = s.strip_prefix(b"-") {
-            s = rest;
-            -1.0
-        } else if let Some(rest) = s.strip_prefix(b"+") {
-            s = rest;
-            1.0
-        } else {
-            1.0
-        };
-
-        // detect NaN, Inf
-        if let Some(rest) = s.strip_case_insensitive_prefix(b"inf") {
-            result = $type::INFINITY;
-            s = rest;
-        } else if let Some(rest) = s.strip_case_insensitive_prefix(b"nan") {
-            // we cannot signal negative NaN in LLVM backed languages
-            // https://github.com/rust-lang/rust/issues/73328 , https://github.com/rust-lang/rust/issues/81261
-            result = $type::NAN;
-            s = rest;
-        } else if !$crate::header::stdlib::hex_float_ahead(s.to_bytes()) {
-            // stafeto: a decimal constant is converted whole, with the
-            // rounding of the whole constant, by the parser of core; the
-            // digits are not accumulated in floating point.
-            let bytes = s.to_bytes();
-            let length = $crate::header::stdlib::decimal_prefix(bytes);
-            if length == 0 {
-                // No conversion: *endptr is the string as it came.
-                if let Some(ref mut end) = endptr {
-                    **end = original.as_ptr().cast_mut();
-                }
-                return 0.0;
-            }
-            let text = unsafe { core::str::from_utf8_unchecked(&bytes[..length]) };
-            result = text.parse::<$type>().unwrap_or(0.0);
-            if result.is_infinite() || (result == 0.0 && $crate::header::stdlib::has_nonzero_digit(&bytes[..length])) {
-                $crate::platform::ERRNO.set($crate::header::errno::ERANGE);
-            }
-            s = unsafe { s.advance_unchecked(length) }.1;
-        } else {
-            if let Some(rest) = s.strip_case_insensitive_prefix(b"0x") {
-                s = rest;
-                radix = 16;
-            }
-
-            while let Some((first_char, rest)) = s.split_first_char() && let Some(digit) = first_char.to_digit(radix) {
-                result *= radix as $type;
-                result += digit as $type;
-                s = rest;
-            }
-
-            if let Some(rest) = s.strip_prefix(b".") {
-                s = rest;
-
-                let mut i = 1.0;
-                while let Some((first_char, after)) = s.split_first_char() && let Some(digit) = first_char.to_digit(radix) {
-                    i *= radix as $type;
-                    result += digit as $type / i;
-                    s = after;
-                }
-            }
-
-            let s_before_exponent = s;
-
-            exponent = if let Some((first, remainder)) = s.split_first() {
-                match (first, radix) {
-                    (b'e' | b'E', 10) | (b'p' | b'P', 16) => {
-                        s = remainder;
-
-                        let is_exponent_positive = if let Some(rest) = s.strip_prefix(b"-") {
-                            s = rest;
-                            false
-                        } else if let Some(rest) = s.strip_prefix(b"+") {
-                            s = rest;
-                            true
-                        } else {
-                            true
-                        };
-
-                        // Exponent digits are always in base 10.
-                        if let Some(first_char) = s.first_char() && first_char.is_digit(10) {
-                            let mut exponent_value: u32 = 0;
-
-                            while let Some((first_char, after)) = s.split_first_char() && let Some(digit) = first_char.to_digit(10) {
-                                exponent_value = exponent_value.saturating_mul(10).saturating_add(digit);
-                                s = after;
-                            }
-
-                            // 2**exponent_value in steps that neither overflow
-                            // nor lose the subnormal range; the exponent of
-                            // a hexadecimal constant is a power of two.
-                            let steps = exponent_value.min(5000) / 60;
-                            let rest_bits = exponent_value.min(5000) % 60;
-                            let mut power: $type = 1.0;
-                            let mut factor: $type = (1u64 << 60) as $type;
-                            if !is_exponent_positive {
-                                factor = 1.0 / factor;
-                            }
-                            for _ in 0..steps {
-                                power *= factor;
-                            }
-                            let tail = (1u64 << rest_bits) as $type;
-                            power = if is_exponent_positive { power * tail } else { power / tail };
-                            Some(power)
-                        } else {
-                            // Exponent had no valid digits after 'e'/'p' and '+'/'-', rollback
-                            s = s_before_exponent;
-                            None
-                        }
-                    }
-                    _ => None,
-                }
-            } else {
-                None
-            };
-        }
-
-        if let Some(ref mut end) = endptr {
-            // This is stupid, but apparently strto* functions want
-            // const input but mut output, yet the man page says
-            // "stores the address of the first invalid character in *endptr"
-            // so obviously it doesn't want us to clone it.
-            **end = s.as_ptr().cast_mut();
-        }
-
-        if let Some(exponent) = exponent {
-            result_sign * result * exponent
-        } else {
-            result_sign * result
-        }
-    }};
-}
-
-/// Project an `Out<struct X { field: Type }>` to `struct X { field: Out<Type> }`.
-///
-/// It is allowed to include only a subset of the struct's fields. The struct must implement
-/// `OutProject`.
 #[macro_export]
 macro_rules! out_project {
     {

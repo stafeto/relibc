@@ -44,6 +44,7 @@ endif
 EXPECT_NAMES=\
 	alloca \
 	arpa_inet/inet_addr \
+	arpa_inet/inet_ntop6 \
 	arpainet \
 	assert \
 	ctype \
@@ -68,15 +69,20 @@ EXPECT_NAMES=\
 	fcntl/posix_fallocate \
 	features \
 	fnmatch \
+	fnmatch_musl \
+	wordexp_arith \
 	glob \
 	iso646 \
 	libgen \
 	locale/duplocale \
 	locale/newlocale \
 	locale/setlocale \
+	locale/setlocale_env \
 	malloc/usable_size \
 	math \
 	regex \
+	regex_ranges \
+	regex_startend \
 	semaphore/lock \
 	setjmp \
 	sigaction \
@@ -97,6 +103,7 @@ EXPECT_NAMES=\
 	stdio/mutex \
 	stdio/popen \
 	stdio/printf \
+	stdio/printf_small_exp \
 	stdio/putc_unlocked \
 	stdio/rename \
 	stdio/renameat \
@@ -108,6 +115,9 @@ EXPECT_NAMES=\
 	stdio/ungetc_multiple \
 	stdio/fscanf_offby1 \
 	stdio/fscanf \
+	stdio/printf_flags \
+	stdio/scanf_pushback \
+	stdio/memstream_rewrite \
 	stdio/printf_neg_pad \
 	stdlib/a64l \
 	stdlib/alloc \
@@ -121,6 +131,7 @@ EXPECT_NAMES=\
 	stdlib/rand48 \
 	stdlib/random \
 	stdlib/strtod \
+	stdlib/strtod_hex \
 	stdlib/strtol \
 	stdlib/strtoul \
 	stdlib/system \
@@ -170,7 +181,9 @@ EXPECT_NAMES=\
 	time/macros \
 	time/mktime \
 	time/strftime \
+	time/strftime_flags \
 	time/strptime \
+	time/strptime_forms \
 	time/time \
 	time/timegm \
 	time/timer \
@@ -188,6 +201,8 @@ EXPECT_NAMES=\
 	unistd/ftruncate \
 	unistd/getopt \
 	unistd/getopt_long \
+	unistd/getopt_optional \
+	unistd/getopt_permute \
 	unistd/nice \
 	unistd/pipe \
 	unistd/readlinkat \
@@ -217,6 +232,7 @@ EXPECT_NAMES=\
 	wchar/wcstod \
 	wchar/wcstok \
 	wchar/wcstol \
+	wchar/wcstol_limits \
 	wchar/wcstoimax \
 	wchar/wcstoumax \
 	wchar/wcscasecmp \

@@ -17,13 +17,24 @@ extern "C" {
 #define USER_PROCESS 7
 #define DEAD_PROCESS 8
 
+/* The layout of musl 1.2.5 for aarch64 (series 0.10): 400 bytes. */
 struct utmpx {
-    char ut_user[32];
-    char ut_id[4];
-    char ut_line[32];
-    pid_t ut_pid;
     short ut_type;
+    short __ut_pad1;
+    pid_t ut_pid;
+    char ut_line[32];
+    char ut_id[4];
+    char ut_user[32];
+    char ut_host[256];
+    struct {
+        short __e_termination;
+        short __e_exit;
+    } ut_exit;
+    int ut_session;
+    int __ut_pad2;
     struct timeval ut_tv;
+    unsigned ut_addr_v6[4];
+    char __unused[20];
 };
 
 void endutxent(void);

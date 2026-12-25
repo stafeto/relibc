@@ -32,7 +32,10 @@ pub struct sgttyb {
 /// The prototype is variadic, as on Linux: a request that takes no argument
 /// (TIOCNOTTY) is called with two, and the third is read as a pointer word.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ioctl(fd: c_int, request: c_ulong, mut __valist: ...) -> c_int {
+pub unsafe extern "C" fn ioctl(fd: c_int, request: c_int, mut __valist: ...) -> c_int {
+    // musl's request is an int: the low 32 bits are the request (AAPCS64 leaves the high half
+    // of the register undefined), whatever the sign.
+    let request = request as u32 as c_ulong;
     let mut out: *mut c_void = unsafe { __valist.next_arg::<*mut c_void>() };
     // These requests take an int by value. A caller puts it in the low 32
     // bits of the register and AAPCS64 leaves the high 32 bits undefined, so

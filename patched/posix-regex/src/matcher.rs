@@ -24,6 +24,7 @@ pub struct PosixRegex<'a> {
     newline: bool,
     no_start: bool,
     no_end: bool,
+    start: usize,
 }
 impl<'a> PosixRegex<'a> {
     /// Create a new matcher instance from the specified alternations. This
@@ -36,6 +37,7 @@ impl<'a> PosixRegex<'a> {
             newline: false,
             no_start: false,
             no_end: false,
+            start: 0,
         }
     }
     /// Chainable function to enable/disable case insensitivity. Default: false.
@@ -62,6 +64,12 @@ impl<'a> PosixRegex<'a> {
     /// When enabled, $ doesn't actually match the end of a string.
     pub fn no_end(mut self, value: bool) -> Self {
         self.no_end = value;
+        self
+    }
+    /// Chainable function to begin the search at `offset` of the input. The
+    /// bytes before it stay visible to word boundaries; ^ matches at `offset`.
+    pub fn start_at(mut self, offset: usize) -> Self {
+        self.start = offset;
         self
     }
     /// Return the total number of matches that **will** be returned by
@@ -99,22 +107,26 @@ impl<'a> PosixRegex<'a> {
         let mut matcher = PosixRegexMatcher {
             base: self,
             input,
-            offset: 0,
+            offset: self.start,
             max_groups: self.count_groups(),
         };
         let internal_prev = RefCell::new(Vec::new());
         let prev = ImmutVec::new(&internal_prev);
+        let sink = RefCell::new(Finals {
+            max_groups: matcher.max_groups,
+            found: Vec::new(),
+        });
         let tree = self.tree[self.tree.root]
             .children(&self.tree)
             .filter_map(|node| {
                 self.tree[node]
                     .child
-                    .map(|child| Node::new(&self.tree, child, prev))
+                    .map(|child| Node::new(&self.tree, child, prev, &sink))
             })
             .collect();
 
         let start = matcher.offset;
-        match matcher.matches_exact(tree) {
+        match matcher.matches_exact(tree, &sink) {
             None => None,
             Some(mut groups) => {
                 assert_eq!(groups[0], None);
@@ -133,7 +145,7 @@ impl<'a> PosixRegex<'a> {
         let mut matcher = PosixRegexMatcher {
             base: self,
             input,
-            offset: 0,
+            offset: self.start,
             max_groups: self.count_groups(),
         };
 
@@ -175,11 +187,15 @@ impl<'a> PosixRegex<'a> {
         };
         let internal_prev = RefCell::new(Vec::new());
         let prev = ImmutVec::new(&internal_prev);
-        let tree = vec![Node::new(&tree, tree.root, prev)];
+        let sink = RefCell::new(Finals {
+            max_groups: matcher.max_groups,
+            found: Vec::new(),
+        });
+        let tree = vec![Node::new(&tree, tree.root, prev, &sink)];
 
         let mut matches = Vec::new();
         while max.map(|max| max > 0).unwrap_or(true) && matcher.offset <= matcher.input.len() {
-            match matcher.matches_exact(tree.clone()) {
+            match matcher.matches_exact(tree.clone(), &sink) {
                 Some(groups) => {
                     if groups[0].unwrap().0 == groups[0].unwrap().1 {
                         matcher.offset += 1;
@@ -191,6 +207,26 @@ impl<'a> PosixRegex<'a> {
             max = max.map(|max| max - 1);
         }
         matches
+    }
+}
+
+/// Leftmost-longest: a match beats the one found before when it starts
+/// earlier, or starts at the same place and ends later.
+#[allow(clippy::type_complexity)]
+fn is_better(new: &[Option<(usize, usize)>], prev: Option<&Box<[Option<(usize, usize)>]>>) -> bool {
+    match (new.first().copied().flatten(), prev.and_then(|p| p[0])) {
+        (Some((ns, ne)), Some((ps, pe))) => ns < ps || (ns == ps && ne > pe),
+        (_, None) => true,
+        (None, Some(_)) => false,
+    }
+}
+
+#[allow(clippy::type_complexity)]
+fn take_finals(sink: &RefCell<Finals>, succeeded: &mut Option<Box<[Option<(usize, usize)>]>>) {
+    for groups in sink.borrow_mut().found.drain(..) {
+        if is_better(&groups, succeeded.as_ref()) {
+            *succeeded = Some(groups);
+        }
     }
 }
 
@@ -207,8 +243,16 @@ struct BackRef {
     len: usize,
 }
 
+/// Matches that end inside the expansion of a group with an empty alternative,
+/// where no later node is left to report them.
+struct Finals {
+    max_groups: usize,
+    found: Vec<Box<[Option<(usize, usize)>]>>,
+}
+
 #[derive(Clone)]
 struct Node<'a> {
+    sink: &'a RefCell<Finals>,
     tree: &'a Tree,
     parent: Option<Rc<Node<'a>>>,
     node: NodeId,
@@ -259,8 +303,14 @@ impl<'a> Node<'a> {
         me
     }
     /// Create a new node. This is only called from the main function to start each alternative path
-    fn new(tree: &'a Tree, node: NodeId, prev: ImmutVec<'a, GroupEvent>) -> Self {
+    fn new(
+        tree: &'a Tree,
+        node: NodeId,
+        prev: ImmutVec<'a, GroupEvent>,
+        sink: &'a RefCell<Finals>,
+    ) -> Self {
         Self::prepare(Self {
+            sink,
             tree,
             parent: None,
             node,
@@ -276,12 +326,12 @@ impl<'a> Node<'a> {
             _ => return,
         };
         self.repeated += 1;
-        let mut parent = Rc::new(self);
-        let mut empty = true;
+        let parent = Rc::new(self);
+        let mut has_empty = false;
         for alternative in parent.tree[parent.node].children(parent.tree) {
             if let Some(node) = parent.tree[alternative].child {
-                empty = false;
                 branches.push(Self::prepare(Self {
+                    sink: parent.sink,
                     tree: parent.tree,
                     parent: Some(Rc::clone(&parent)),
                     node,
@@ -293,15 +343,23 @@ impl<'a> Node<'a> {
                     repeated: 0,
                     backref: None,
                 }));
+            } else {
+                has_empty = true;
             }
         }
-        if empty {
-            let parent = Rc::get_mut(&mut parent)
-                .expect("group empty but still there's a dangling reference");
+        if has_empty {
+            // An alternative with nothing in it matches the empty string: the
+            // group is entered and left at once, whatever the others do.
+            let mut done = (*parent).clone();
             for &open in &[true, false] {
-                parent.prev = parent.prev.push(GroupEvent { open, id, offset });
+                done.prev = done.prev.push(GroupEvent { open, id, offset });
             }
-            parent.add_branches(branches, offset);
+            done.add_branches(branches, offset);
+            if done.is_final() {
+                let mut sink = done.sink.borrow_mut();
+                let groups = done.get_capturing_groups(sink.max_groups, offset);
+                sink.found.push(groups);
+            }
         }
     }
     /// Get the internal token node without additional state metadata
@@ -516,7 +574,11 @@ impl PosixRegexMatcher<'_> {
     }
 
     #[allow(clippy::type_complexity)]
-    fn matches_exact(&mut self, mut branches: Vec<Node>) -> Option<Box<[Option<(usize, usize)>]>> {
+    fn matches_exact(
+        &mut self,
+        mut branches: Vec<Node>,
+        sink: &RefCell<Finals>,
+    ) -> Option<Box<[Option<(usize, usize)>]>> {
         // Whether or not any branch, at any point, got fully explored. This
         // means at least one path of the regex successfully completed!
         let mut succeeded = None;
@@ -532,6 +594,7 @@ impl PosixRegexMatcher<'_> {
 
             set.clear();
             let mut insert = self.expand(&mut set, &mut branches);
+            take_finals(sink, &mut succeeded);
             branches.append(&mut insert);
 
             // Handle zero-width stuff
@@ -556,7 +619,7 @@ impl PosixRegexMatcher<'_> {
                                         || (self.base.newline && next == Some(b'\n'))
                                 }
                                 Token::Start => {
-                                    (!self.base.no_start && self.offset == 0)
+                                    (!self.base.no_start && self.offset == self.base.start)
                                         || (self.base.newline && prev == Some(b'\n'))
                                 }
                                 Token::WordEnd => next.map(ctype::is_word_boundary).unwrap_or(true),
@@ -570,8 +633,10 @@ impl PosixRegexMatcher<'_> {
                                 branch.add_branches(&mut insert, self.offset);
                             }
                             if branch.is_final() {
-                                succeeded =
-                                    Some(branch.get_capturing_groups(self.max_groups, self.offset));
+                                let groups = branch.get_capturing_groups(self.max_groups, self.offset);
+                                if is_better(&groups, succeeded.as_ref()) {
+                                    succeeded = Some(groups);
+                                }
                             }
                             remove += 1;
                         }
@@ -585,6 +650,7 @@ impl PosixRegexMatcher<'_> {
                 }
                 set.clear();
                 let mut insert2 = self.expand(&mut set, &mut insert);
+                take_finals(sink, &mut succeeded);
                 branches.append(&mut insert);
                 branches.append(&mut insert2);
             }
@@ -654,17 +720,7 @@ impl PosixRegexMatcher<'_> {
                     if branch.is_final() {
                         let groups = branch.get_capturing_groups(self.max_groups, self.offset);
 
-                        let mut add = true;
-                        if let Some((new_start, new_end)) = groups[0] {
-                            if let Some(previous) = succeeded.as_ref() {
-                                if let Some((prev_start, prev_end)) = previous[0] {
-                                    if new_end - new_start <= prev_end - prev_start {
-                                        add = false;
-                                    }
-                                }
-                            }
-                        }
-                        if add {
+                        if is_better(&groups, succeeded.as_ref()) {
                             succeeded = Some(groups);
                         }
                     }
@@ -721,8 +777,45 @@ mod tests {
     fn matches(regex: &str, input: &str) -> Vec<Box<[Option<(usize, usize)>]>> {
         compile(regex).matches(input.as_bytes(), None)
     }
+    fn ere(regex: &str, input: &str) -> Vec<Box<[Option<(usize, usize)>]>> {
+        PosixRegexBuilder::new(regex.as_bytes())
+            .with_default_classes()
+            .extended(true)
+            .compile()
+            .expect("error compiling regex")
+            .matches(input.as_bytes(), None)
+    }
     fn matches_exact(regex: &str, input: &str) -> Option<Box<[Option<(usize, usize)>]>> {
         compile(regex).matches_exact(input.as_bytes())
+    }
+
+    #[test]
+    fn longest_leftmost_with_end_anchor() {
+        let m = matches("[^/]*$", "/var/test");
+        assert_eq!(m[0][0], Some((5, 9)));
+        let m = matches("e*$", "tee");
+        assert_eq!(m[0][0], Some((1, 3)));
+    }
+
+    #[test]
+    fn empty_alternative() {
+        assert_eq!(ere("(x|)l", "lib")[0][0], Some((0, 1)));
+        assert_eq!(ere("(^/|)[^/][^/]*", "usr")[0][0], Some((0, 3)));
+        assert_eq!(ere("", "test")[0][0], Some((0, 0)));
+        assert_eq!(ere("a|", "test")[0][0], Some((0, 0)));
+        assert_eq!(ere("x(a|)", "xb")[0][0], Some((0, 1)));
+        assert_eq!(ere("(a|)*b", "aab")[0][0], Some((0, 3)));
+    }
+
+    #[test]
+    fn start_at_keeps_context() {
+        let re = PosixRegexBuilder::new(b"\\<b*")
+            .with_default_classes()
+            .compile()
+            .unwrap();
+        // The b of "abc" is inside a word, so \\< matches nowhere from 1 on.
+        assert!(re.clone().start_at(1).matches(b"abc", Some(1)).is_empty());
+        assert_eq!(re.start_at(0).matches(b"abc", Some(1))[0][0], Some((0, 0)));
     }
 
     #[test]

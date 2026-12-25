@@ -26,7 +26,7 @@
 
 use super::timer_left::time_left;
 use crate::platform::sys::timer_fire;
-use alloc::{boxed::Box, vec::Vec};
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::{
     mem::MaybeUninit,
     ptr,
@@ -65,12 +65,18 @@ const NANOS: u64 = 1_000_000_000;
 
 struct Inner {
     armed: bool,
-    /// The next expiry, on the monotonic clock (ns).
+    /// The next expiry (ns) on the clock `base` names.
     next: u64,
+    /// `next` is a time of CLOCK_REALTIME: the timer was armed with an absolute time of it
+    /// and expires when the calendar reaches it, however the clock is slewed or set.
+    calendar: bool,
     /// The period (ns), 0 for a timer that fires once.
     interval: u64,
     /// The expiries that came while the previous notice was not yet given.
     overrun: c_int,
+    /// SIGEV_THREAD: the expiries that came while a notice was still running;
+    /// the next notice takes them as its overrun.
+    coalesced: u64,
 }
 
 struct Timer {
@@ -84,7 +90,16 @@ struct Timer {
     /// Counts the changes the helper must look at.
     epoch: AtomicU32,
     gone: AtomicBool,
+    /// The threads of SIGEV_THREAD notices that have not ended. A thread
+    /// is made for an expiry and the helper may make them faster than
+    /// they run (they start on its processor, at its level): while
+    /// `MAX_NOTICES` are alive the expiries are coalesced into the overrun
+    /// of the next notice.
+    notices: Arc<AtomicU32>,
 }
+
+/// The notice threads of one timer that may be alive together.
+const MAX_NOTICES: u32 = 1;
 
 unsafe impl Send for Timer {}
 unsafe impl Sync for Timer {}
@@ -105,6 +120,21 @@ fn now(clock: clockid_t) -> u64 {
         .saturating_mul(NANOS)
         .saturating_add(at.tv_nsec.max(0) as u64)
 }
+
+/// The clock `next` of a timer is on.
+fn base(timer: &Timer, inner: &Inner) -> clockid_t {
+    if timer.cpu {
+        timer.clock
+    } else if inner.calendar {
+        CLOCK_REALTIME
+    } else {
+        CLOCK_MONOTONIC
+    }
+}
+
+/// The longest sleep of the helper for a time of the calendar: a set of the clock is noticed
+/// within it.
+const LOOK: u64 = 100_000_000;
 
 fn to_ns(at: &timespec) -> u64 {
     (at.tv_sec.max(0) as u64)
@@ -215,12 +245,16 @@ extern "C" fn helper(arg: *mut c_void) -> *mut c_void {
             if !inner.armed {
                 (seen, None)
             } else {
-                let at = now(if timer.cpu { timer.clock } else { CLOCK_MONOTONIC });
+                let at = now(base(timer, &inner));
                 if at >= inner.next {
                     let count = if inner.interval > 0 {
                         let missed = (at - inner.next) / inner.interval;
                         inner.next += (missed + 1) * inner.interval;
-                        inner.overrun = missed.min(i32::MAX as u64) as c_int;
+                        // The overrun of a SIGEV_THREAD notice is set when the
+                        // notice is made (below).
+                        if timer.event.sigev_notify != SIGEV_THREAD {
+                            inner.overrun = missed.min(i32::MAX as u64) as c_int;
+                        }
                         missed.saturating_add(1)
                     } else {
                         inner.armed = false;
@@ -237,6 +271,28 @@ extern "C" fn helper(arg: *mut c_void) -> *mut c_void {
                     let remote = timer.remote.load(Ordering::Acquire);
                     if remote != 0 {
                         timer_fire(remote, count);
+                    } else if timer.event.sigev_notify == SIGEV_THREAD {
+                        // The helper is the only maker of these threads. A
+                        // notice that is still running makes the expiries
+                        // that come meanwhile one: the next notice takes them
+                        // as its overrun, so the function never runs beside
+                        // itself and the notices stay in order.
+                        let mut inner = timer.inner.lock();
+                        if timer.notices.load(Ordering::Acquire) >= MAX_NOTICES {
+                            inner.coalesced = inner.coalesced.saturating_add(count);
+                        } else {
+                            inner.overrun = inner
+                                .coalesced
+                                .saturating_add(count - 1)
+                                .min(i32::MAX as u64)
+                                as c_int;
+                            inner.coalesced = 0;
+                            timer.notices.fetch_add(1, Ordering::AcqRel);
+                            drop(inner);
+                            unsafe {
+                                aio::notify_event_counted(&timer.event, Some(timer.notices.clone()))
+                            };
+                        }
                     } else {
                         unsafe { aio::notify_event(&timer.event) };
                     }
@@ -248,6 +304,8 @@ extern "C" fn helper(arg: *mut c_void) -> *mut c_void {
                     // that is left.
                     let left = inner.next - at;
                     (seen, Some(now(CLOCK_MONOTONIC) + (left / 4).max(1_000_000)))
+                } else if inner.calendar {
+                    (seen, Some(now(CLOCK_MONOTONIC) + (inner.next - at).min(LOOK)))
                 } else {
                     (seen, Some(inner.next))
                 }
@@ -287,13 +345,16 @@ pub fn create(clock: clockid_t, event: &sigevent) -> Result<timer_t, Errno> {
         event: event.clone(),
         inner: Mutex::new(Inner {
             armed: false,
+            calendar: false,
             next: 0,
             interval: 0,
             overrun: 0,
+            coalesced: 0,
         }),
         remote: AtomicUsize::new(0),
         epoch: AtomicU32::new(0),
         gone: AtomicBool::new(false),
+        notices: Arc::new(AtomicU32::new(0)),
     }));
     let id = (timer as usize | TAG) as timer_t;
     REGISTRY.lock().push(timer as usize);
@@ -360,7 +421,7 @@ pub fn create(clock: clockid_t, event: &sigevent) -> Result<timer_t, Errno> {
 }
 
 fn remaining(timer: &Timer, inner: &Inner) -> itimerspec {
-    let at = now(if timer.cpu { timer.clock } else { CLOCK_MONOTONIC });
+    let at = now(base(timer, inner));
     let quiet = timer.event.sigev_notify == SIGEV_NONE;
     itimerspec {
         it_interval: to_timespec(inner.interval),
@@ -414,17 +475,16 @@ pub fn settime(id: timer_t, flags: c_int, value: &itimerspec) -> Option<Result<i
         inner.armed = false;
     } else {
         let given = to_ns(&value.it_value);
-        inner.next = if flags & TIMER_ABSTIME == 0 {
-            mono.saturating_add(given)
-        } else if timer.clock == CLOCK_MONOTONIC || timer.cpu {
+        let absolute = flags & TIMER_ABSTIME != 0;
+        inner.calendar = absolute && !timer.cpu && timer.clock == CLOCK_REALTIME;
+        inner.next = if absolute {
             given
         } else {
-            // The time of the realtime clock is turned into the monotonic
-            // scale now, as the clock service does for its timers.
-            mono.saturating_add(given.saturating_sub(now(CLOCK_REALTIME)))
+            mono.saturating_add(given)
         };
         inner.interval = to_ns(&value.it_interval);
         inner.overrun = 0;
+        inner.coalesced = 0;
         inner.armed = true;
     }
     let remote = timer.remote.load(Ordering::Acquire);

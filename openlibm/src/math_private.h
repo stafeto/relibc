@@ -372,4 +372,14 @@ long double __kernel_sinl(long double, long double, int);
 long double __kernel_cosl(long double, long double);
 long double __kernel_tanl(long double, long double, int);
 
+/*
+ * Evaluate an expression for its floating-point exceptions only, as musl's
+ * FORCE_EVAL does: the volatile store keeps the evaluation under every
+ * optimisation level and the strict floating-point model.
+ */
+#define OLM_FORCE_EVAL(x) do { \
+	volatile __typeof__(x) olm_force_eval_ = (x); \
+	(void)olm_force_eval_; \
+} while (0)
+
 #endif /* !_MATH_PRIVATE_H_ */

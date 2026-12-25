@@ -155,11 +155,11 @@ pub const MSG_CMSG_CLOEXEC: c_int = 0x40000000;
 ///
 /// Join a multicast group and allow receiving data only from a specified
 /// source.
-pub const IP_ADD_SOURCE_MEMBERSHIP: c_int = 70;
+pub const IP_ADD_SOURCE_MEMBERSHIP: c_int = 39;
 /// Non-POSIX, see <https://www.man7.org/linux/man-pages/man2/IP_DROP_SOURCE_MEMBERSHIP.2const.html>.
 ///
 /// Leave a source-specific multicast group.
-pub const IP_DROP_SOURCE_MEMBERSHIP: c_int = 71;
+pub const IP_DROP_SOURCE_MEMBERSHIP: c_int = 40;
 /// Non-POSIX, see <https://datatracker.ietf.org/doc/html/rfc3678#section-5.1.2>.
 ///
 /// Join a source-specific group.

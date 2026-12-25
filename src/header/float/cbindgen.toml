@@ -6,7 +6,7 @@ after_includes = """
 #ifndef _RELIBC_BITS_FLOAT_H
 #define _RELIBC_BITS_FLOAT_H
 
-#define FLT_ROUNDS (flt_rounds())
+#define FLT_ROUNDS (__flt_rounds())
 
 // Shamelessly copy pasted from musl:
 

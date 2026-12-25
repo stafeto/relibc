@@ -88,6 +88,8 @@ atan(double x)
 	    else     return -atanhi[3]-*(volatile double *)&atanlo[3];
 	} if (ix < 0x3fdc0000) {	/* |x| < 0.4375 */
 	    if (ix < 0x3e400000) {	/* |x| < 2^-27 */
+		if (ix < 0x00100000)	/* subnormal x: raise underflow */
+		    OLM_FORCE_EVAL((float)x);
 		if(huge+x>one) return x;	/* raise inexact */
 	    }
 	    id = -1;

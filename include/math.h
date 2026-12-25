@@ -3,6 +3,7 @@
 #define __XSI_VISIBLE 700
 #endif
 
+#include <features.h>
 #include <openlibm_math.h>
 
 // Missing typedefs
@@ -115,4 +116,59 @@ typedef double double_t;
 
 #ifndef M_SQRT1_2l
 #define M_SQRT1_2l  0.707106781186547524400844362104849039L /* 1/sqrt(2) */
+#endif
+
+/* The names of the BSD and GNU interfaces, under the feature macros of musl's
+ * math.h (features.h turns the default set into _BSD_SOURCE). */
+#if defined(_GNU_SOURCE) || defined(_BSD_SOURCE)
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#ifndef HUGE
+#define HUGE 3.40282346638528859812e+38F
+#endif
+
+double      drem(double, double);
+float       dremf(float, float);
+
+int         finite(double);
+int         finitef(float);
+
+double      scalb(double, double);
+float       scalbf(float, float);
+
+double      significand(double);
+float       significandf(float);
+
+double      lgamma_r(double, int *);
+float       lgammaf_r(float, int *);
+
+float       j0f(float);
+float       j1f(float);
+float       jnf(int, float);
+
+float       y0f(float);
+float       y1f(float);
+float       ynf(int, float);
+
+#ifdef _GNU_SOURCE
+long double lgammal_r(long double, int *);
+
+void        sincos(double, double *, double *);
+void        sincosf(float, float *, float *);
+void        sincosl(long double, long double *, long double *);
+
+double      exp10(double);
+float       exp10f(float);
+long double exp10l(long double);
+
+double      pow10(double);
+float       pow10f(float);
+long double pow10l(long double);
+#endif
+
+#ifdef __cplusplus
+}
+#endif
 #endif

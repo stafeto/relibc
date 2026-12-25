@@ -9,10 +9,13 @@ use crate::{
 
 use crate::header::{
     bits_arpainet::htons,
-    errno::{EAGAIN, EBADMSG, EINTR, EINVAL, EIO, ENOSYS, ETIMEDOUT},
-    netinet_in::{IPPROTO_UDP, in_addr, sockaddr_in},
-    poll::{POLLIN, pollfd},
-    sys_socket::constants::{AF_INET, SOCK_CLOEXEC, SOCK_DGRAM},
+    errno::{EAGAIN, EBADMSG, EINPROGRESS, EINTR, EINVAL, EIO, ENOSYS, ETIMEDOUT},
+    netinet_in::{IPPROTO_TCP, IPPROTO_UDP, in_addr, sockaddr_in},
+    poll::{POLLIN, POLLOUT, pollfd},
+    sys_socket::constants::{
+        AF_INET, MSG_NOSIGNAL, SO_ERROR, SOCK_CLOEXEC, SOCK_DGRAM, SOCK_NONBLOCK, SOCK_STREAM,
+        SOL_SOCKET,
+    },
     time::{self, timespec},
 };
 
@@ -72,6 +75,94 @@ fn socket_address(server: u32) -> [u8; size_of::<sockaddr_in>()] {
     dest
 }
 
+impl Socket {
+    fn wait(&self, events: i16, deadline: i64) -> Result<(), Errno> {
+        loop {
+            let left = deadline - monotonic_ms();
+            if left <= 0 {
+                return Err(Errno(ETIMEDOUT));
+            }
+            let mut entry = pollfd {
+                fd: self.0,
+                events,
+                revents: 0,
+            };
+            // SAFETY: `entry` is one valid poll descriptor.
+            let ready = unsafe { crate::header::poll::poll(&mut entry, 1, left as i32) };
+            if ready > 0 {
+                return Ok(());
+            }
+            if ready == 0 {
+                return Err(Errno(ETIMEDOUT));
+            }
+            let error = crate::platform::ERRNO.get();
+            if error != EINTR {
+                return Err(Errno(error));
+            }
+        }
+    }
+
+    fn receive(&self, mut bytes: &mut [u8], deadline: i64) -> Result<(), Errno> {
+        while !bytes.is_empty() {
+            self.wait(POLLIN, deadline)?;
+            match Sys::recvfrom(self.0, Out::from_mut(&mut *bytes), 0, None) {
+                Ok((0, _)) => return Err(Errno(EBADMSG)),
+                Ok((count, _)) => bytes = &mut bytes[count..],
+                Err(Errno(EAGAIN | EINTR)) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+}
+
+/// One DNS frame in each direction, with a single deadline for connection,
+/// writes and reads. The reply's two-byte length bounds the allocation.
+fn tcp_reply(server: u32, packet: &[u8], deadline: i64) -> Result<Vec<u8>, Errno> {
+    let sock = Socket(Sys::socket(
+        AF_INET,
+        SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC,
+        i32::from(IPPROTO_TCP),
+    )?);
+    match Sys::connect(sock.0, &socket_address(server)) {
+        Ok(_) => {}
+        Err(Errno(EINPROGRESS | EINTR)) => {
+            sock.wait(POLLOUT, deadline)?;
+            let mut error = [0; 4];
+            if Sys::getsockopt(sock.0, SOL_SOCKET, SO_ERROR, &mut error)? != 4 {
+                return Err(Errno(EIO));
+            }
+            if i32::from_ne_bytes(error) != 0 {
+                return Err(Errno(i32::from_ne_bytes(error)));
+            }
+        }
+        Err(e) => return Err(e),
+    }
+    let length = u16::try_from(packet.len()).map_err(|_| Errno(EINVAL))?;
+    let mut frame = Vec::with_capacity(packet.len() + 2);
+    frame.extend_from_slice(&length.to_be_bytes());
+    frame.extend_from_slice(packet);
+    let mut remaining = frame.as_slice();
+    while !remaining.is_empty() {
+        sock.wait(POLLOUT, deadline)?;
+        match Sys::sendto(sock.0, remaining, MSG_NOSIGNAL, None) {
+            Ok(0) => return Err(Errno(EIO)),
+            Ok(count) => remaining = &remaining[count..],
+            Err(Errno(EAGAIN | EINTR)) => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let mut size = [0; 2];
+    sock.receive(&mut size, deadline)?;
+    let size = usize::from(u16::from_be_bytes(size));
+    if size < 12 {
+        return Err(Errno(EBADMSG));
+    }
+    frame.resize(size, 0);
+    sock.receive(&mut frame, deadline)?;
+    Ok(frame)
+}
+
 /// What one received datagram means for the question.
 enum Verdict {
     /// Not an answer to this query: wait on.
@@ -105,7 +196,12 @@ fn judge(
     if u16::from_be_bytes([reply[4], reply[5]]) != 1 {
         return Ok(Verdict::Discard);
     }
-    let response = Dns::parse(reply).map_err(|_| Errno(EBADMSG))?;
+    let response = if reply[2] & 0x02 != 0 {
+        Dns::parse_reply(reply, true)
+    } else {
+        Dns::parse(reply)
+    }
+    .map_err(|_| Errno(EBADMSG))?;
     let asked = response.queries.first();
     let same = asked.is_some_and(|question| {
         question.name.eq_ignore_ascii_case(name)
@@ -208,7 +304,29 @@ fn query(name: &str, q_type: u16) -> Result<Vec<DnsAnswer>, Errno> {
                 };
                 match judge(&buffer[..count], &from, &servers, id, name, q_type)? {
                     Verdict::Discard => {}
-                    Verdict::Answer(records) => return Ok(records),
+                    Verdict::Answer(records) => {
+                        if buffer[2] & 0x02 != 0 {
+                            // A delayed UDP answer can belong to an earlier
+                            // server. Retry at the validated sender's address.
+                            let sender: &sockaddr_in = plain::from_bytes(&from).unwrap();
+                            let peer = sender.sin_addr.s_addr;
+                            if let Ok(reply) = tcp_reply(peer, &packet, deadline)
+                                && reply[2] & 0x02 == 0
+                                && let Ok(Verdict::Answer(full)) =
+                                    judge(&reply, &from, &[peer], id, name, q_type)
+                            {
+                                return Ok(full);
+                            }
+                            // An empty truncated answer (a server that limits the rate of its
+                            // answers sends it) with no TCP answer is a failure of this server,
+                            // as in musl: the next one is asked and the lookup ends in EAI_AGAIN.
+                            if records.is_empty() {
+                                failed = true;
+                                break;
+                            }
+                        }
+                        return Ok(records);
+                    }
                     Verdict::Next => {
                         failed = true;
                         break;
@@ -349,6 +467,12 @@ fn parse_revdns_answer(data: &[u8]) -> Vec<u8> {
             return vec![0];
         }
         index = cursor + offset + 1;
+        // A label that runs past the data (a missing terminator, or a length
+        // byte that points beyond it) leaves no byte of the output to hold
+        // its dot.
+        if index > length {
+            return vec![0];
+        }
         // First byte was skipped so index is one less
         output[index - 1] = b'.';
         cursor = index;
@@ -365,24 +489,24 @@ fn parse_revdns_answer(data: &[u8]) -> Vec<u8> {
     output
 }
 
+/// The address of a dotted quad: four fields of one to three decimal digits,
+/// each at most 255. Any other text (a name of four labels such as
+/// `logs.eu-central-1.amazonaws.com` included) is `None`, so that it goes to
+/// the name server.
 pub fn parse_ipv4_string(ip_string: &str) -> Option<u32> {
-    let dns_vec: Vec<u8> = ip_string
-        .trim()
-        .split('.')
-        .map(|octet| octet.parse::<u8>().unwrap_or(0))
-        .collect();
-
-    if dns_vec.len() != 4 {
+    let mut octets = [0u8; 4];
+    let mut fields = ip_string.trim().split('.');
+    for octet in &mut octets {
+        let field = fields.next()?;
+        if field.is_empty() || field.len() > 3 || !field.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        *octet = field.parse::<u8>().ok()?;
+    }
+    if fields.next().is_some() {
         return None;
     }
-
-    let mut dns_arr = [0u8; 4];
-
-    for (i, octet) in dns_vec.iter().enumerate() {
-        dns_arr[i] = *octet;
-    }
-
-    Some(u32::from_ne_bytes(dns_arr))
+    Some(u32::from_ne_bytes(octets))
 }
 
 #[cfg(test)]
@@ -390,7 +514,28 @@ mod tests {
     use alloc::str;
     use core::ffi::CStr;
 
-    use super::parse_revdns_answer;
+    use super::{parse_ipv4_string, parse_revdns_answer};
+
+    #[test]
+    fn a_name_of_four_labels_is_no_address() {
+        assert_eq!(parse_ipv4_string("logs.eu-central-1.amazonaws.com"), None);
+        assert_eq!(parse_ipv4_string("a.b.c.d"), None);
+        assert_eq!(parse_ipv4_string("1.2.3.x"), None);
+        assert_eq!(parse_ipv4_string("1.2.3.256"), None);
+        assert_eq!(parse_ipv4_string("1.2.3"), None);
+        assert_eq!(parse_ipv4_string("1.2.3.4.5"), None);
+        assert_eq!(parse_ipv4_string("1..3.4"), None);
+        assert_eq!(parse_ipv4_string("+1.2.3.4"), None);
+        assert_eq!(
+            parse_ipv4_string(" 10.1.2.3 "),
+            Some(u32::from_ne_bytes([10, 1, 2, 3]))
+        );
+        assert_eq!(parse_ipv4_string("0.0.0.0"), Some(0));
+        assert_eq!(
+            parse_ipv4_string("255.255.255.255"),
+            Some(u32::from_ne_bytes([255; 4]))
+        );
+    }
 
     // Actual response from a query
     const DNS_GOOGLE: &[u8] = &[3, 100, 110, 115, 6, 103, 111, 111, 103, 108, 101, 0];
@@ -408,6 +553,19 @@ mod tests {
     const EMPTY_RESPONSE: &[u8] = &[0];
     const EXPECTED_EMPTY_RESPONSE: &str = "\0";
     const EXPECTED_EMPTY_RESPONSE_RT: &str = "";
+
+    #[test]
+    fn a_label_past_the_end_of_the_data_gives_the_empty_name() {
+        // Found by fuzzing: the length byte 6 of the second label points past
+        // the data, and the dot went to a byte the output does not have.
+        assert_eq!(
+            parse_revdns_answer(&[3, b'd', b'n', b's', 6, 0, 0, b'r']),
+            [0]
+        );
+        // No terminating zero label.
+        assert_eq!(parse_revdns_answer(&[3, b'd', b'n', b's']), [0]);
+        assert_eq!(parse_revdns_answer(&[9, b'a']), [0]);
+    }
 
     #[test]
     fn dns_response_dns_google() {

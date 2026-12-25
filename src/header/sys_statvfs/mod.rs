@@ -8,12 +8,14 @@ use crate::{
     out::Out,
     platform::{
         Pal, Sys,
-        types::{c_char, c_int, c_ulong, fsblkcnt_t, fsfilcnt_t},
+        types::{c_char, c_int, c_uint, c_ulong, fsblkcnt_t, fsfilcnt_t},
     },
 };
 
-//pub const ST_RDONLY
-//pub const ST_NOSUID
+/// Read-only file system (`f_flag`).
+pub const ST_RDONLY: c_ulong = 1;
+/// `setuid` and `setgid` bits are ignored (`f_flag`).
+pub const ST_NOSUID: c_ulong = 2;
 
 #[repr(C)]
 #[derive(Default)]
@@ -29,7 +31,13 @@ pub struct statvfs {
     pub f_fsid: c_ulong,
     pub f_flag: c_ulong,
     pub f_namemax: c_ulong,
+    /// musl's `f_type` and the room after it (112 bytes in all).
+    pub f_type: c_uint,
+    pub __reserved: [c_int; 5],
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::size_of::<statvfs>() == 112);
 
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/fstatvfs.html>.
 #[unsafe(no_mangle)]

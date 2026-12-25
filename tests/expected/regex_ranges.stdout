@@ -1,0 +1,11 @@
+[^/]*$ on /var/test: 5-9
+e*$ on tee: 1-3
+[a-z]*$ on ab cd: 3-5
+ on test: 0-0
+a| on test: 0-0
+() on test: 0-0
+(x|)l on lib: 0-1
+x(a|) on xb: 0-1
+(a|)*b on aab: 0-3
+\(^/\|\)[^/][^/]* on /usr/lib: 0-4
+\(^/\|\)[^/][^/]* on /lib: 1-4

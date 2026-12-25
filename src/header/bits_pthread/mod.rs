@@ -4,7 +4,7 @@
 
 #![allow(non_camel_case_types)]
 
-use crate::platform::types::{c_int, c_uchar};
+use crate::platform::types::{c_int, c_long, c_uchar};
 
 pub use crate::header::{
     bits_pthread_t::pthread_t,
@@ -22,20 +22,20 @@ pub use crate::header::{
 /// Used for read/write lock attributes.
 #[repr(C)]
 pub union pthread_rwlockattr_t {
-    __relibc_internal_size: [c_uchar; 2],
-    __relibc_internal_align: c_uchar,
+    __relibc_internal_size: [c_uchar; 8],
+    __relibc_internal_align: c_int,
 }
 /// Used for read-write locks.
 #[repr(C)]
 pub union pthread_rwlock_t {
-    __relibc_internal_size: [c_uchar; 8],
-    __relibc_internal_align: c_int,
+    __relibc_internal_size: [c_uchar; 56],
+    __relibc_internal_align: c_long,
 }
 /// Used to identify a barrier.
 #[repr(C)]
 pub union pthread_barrier_t {
-    __relibc_internal_size: [c_uchar; 24],
-    __relibc_internal_align: c_int,
+    __relibc_internal_size: [c_uchar; 32],
+    __relibc_internal_align: c_long,
 }
 /// Used to define a barrier attributes object.
 #[repr(C)]
@@ -46,13 +46,13 @@ pub union pthread_barrierattr_t {
 /// Used to identify a mutex attribute object.
 #[repr(C)]
 pub union pthread_mutexattr_t {
-    __relibc_internal_size: [c_uchar; 20],
+    __relibc_internal_size: [c_uchar; 4],
     __relibc_internal_align: c_int,
 }
 /// Used to identify a condition attribute object.
 #[repr(C)]
 pub union pthread_condattr_t {
-    __relibc_internal_size: [c_uchar; 8],
+    __relibc_internal_size: [c_uchar; 4],
     __relibc_internal_align: c_int,
 }
 /// Used to identify a spin lock.
@@ -62,35 +62,17 @@ pub union pthread_spinlock_t {
     __relibc_internal_align: c_int,
 }
 
+/// The exported type holds the wrapped one: the wrapped type is no larger and
+/// needs no stricter alignment. The exported sizes are those of musl, so an
+/// object of the program is as large as its own libc makes it, and the room
+/// beyond the wrapped type stays zero.
 #[macro_export]
 macro_rules! pthread_assert_equal_size(
     ($export:ident, $wrapped:ident) => {
-        const _: () = unsafe {
+        const _: () = {
             type Wrapped = $crate::header::pthread::$wrapped;
-
-            // Fail at compile-time if sizes differ.
-
-            // TODO: Is this UB?
-            let export = $export { __relibc_internal_align: 0 };
-            let _: Wrapped = core::mem::transmute(export.__relibc_internal_size);
-
-            // Fail at compile-time if alignments differ.
-            let a = [0_u8; core::mem::align_of::<$export>()];
-            #[expect(clippy::useless_transmute)]
-            let _: [u8; core::mem::align_of::<Wrapped>()] = core::mem::transmute(a);
-        };
-        // TODO: Turn into a macro?
-        #[cfg(all(target_os = "redox", feature = "check_against_libc_crate"))]
-        const _: () = unsafe {
-            use ::__libc_only_for_layout_checks as libc;
-
-            let export = $export { __relibc_internal_align: 0 };
-            let _: libc::$export = core::mem::transmute(export.__relibc_internal_size);
-
-            let a = [0_u8; core::mem::align_of::<$export>()];
-            #[expect(clippy::useless_transmute)]
-            let _: [u8; core::mem::align_of::<libc::$export>()] = core::mem::transmute(a);
-
+            assert!(core::mem::size_of::<Wrapped>() <= core::mem::size_of::<$export>());
+            assert!(core::mem::align_of::<Wrapped>() <= core::mem::align_of::<$export>());
         };
     }
 );

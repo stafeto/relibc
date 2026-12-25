@@ -1,8 +1,10 @@
+#[cfg(stafeto)]
+use crate::header::sys_stat;
 use crate::{
     header::{
         errno,
         limits::{
-            FILESIZEBITS, LINK_MAX, MAX_CANON, MAX_INPUT, NAME_MAX, PATH_MAX, PIPE_BUF,
+            FILESIZEBITS, LINK_MAX, MAX_CANON, MAX_INPUT, NAME_MAX,
             POSIX_ALLOC_SIZE_MIN, SYMLINK_MAX,
         },
         unistd::_POSIX_VDISABLE,
@@ -59,6 +61,26 @@ pub const _PC_SYMLINK_MAX: c_int = 19;
 /// Corresponding pathconf constant for `_POSIX2_SYMLINKS` from `unistd.h`.
 pub const _PC_2_SYMLINKS: c_int = 20;
 
+/// st_dev of the layered root and of the file service of /data ("layr" and "data" in ASCII): both
+/// answer link() with EMLINK on the first link, so {LINK_MAX} of a file there is 1.
+#[cfg(stafeto)]
+const NO_LINKS_DEVICES: [u64; 2] = [0x6c61_7972, 0x6461_7461];
+
+/// {LINK_MAX} of the file the stat call describes: 1 on a volume that takes no second link,
+/// the library's value elsewhere. A failed stat is the error of pathconf.
+#[cfg(stafeto)]
+fn link_max_of(stat_call: impl FnOnce(*mut sys_stat::stat) -> c_int) -> c_long {
+    let mut st: sys_stat::stat = unsafe { core::mem::zeroed() };
+    if stat_call(&mut st) < 0 {
+        return -1;
+    }
+    if NO_LINKS_DEVICES.contains(&(st.st_dev as u64)) {
+        1
+    } else {
+        LINK_MAX
+    }
+}
+
 fn pc(name: c_int) -> c_long {
     // Settings from musl, some adjusted
     match name {
@@ -66,8 +88,13 @@ fn pc(name: c_int) -> c_long {
         _PC_MAX_CANON => MAX_CANON,
         _PC_MAX_INPUT => MAX_INPUT,
         _PC_NAME_MAX => NAME_MAX.try_into().unwrap_or(-1),
-        _PC_PATH_MAX => PATH_MAX.try_into().unwrap_or(-1),
-        _PC_PIPE_BUF => PIPE_BUF,
+        // stafeto: the library takes 4095 bytes and a terminator and brings a longer directory part
+        // down to what the services take, so the answer is the one of limits.h.
+        _PC_PATH_MAX => crate::header::limits::PATH_MAX.try_into().unwrap_or(-1),
+        #[cfg(stafeto)]
+        _PC_PIPE_BUF => crate::header::limits::LAYER_PIPE_ATOMIC,
+        #[cfg(not(stafeto))]
+        _PC_PIPE_BUF => crate::header::limits::PIPE_BUF,
         _PC_CHOWN_RESTRICTED => 1,
         _PC_NO_TRUNC => 1,
         _PC_VDISABLE => _POSIX_VDISABLE.into(),
@@ -100,9 +127,14 @@ fn pc(name: c_int) -> c_long {
 /// `name` is invalid, returns `-1` and sets errno to indicate the error.
 ///
 /// # Implementation
-/// `_fildes` is ignored.
+/// `_fildes` is ignored except for `_PC_LINK_MAX`, which is 1 on the stafeto layered root and
+/// `/data` (no hard links there) and fails with the error of `fstat`.
 #[unsafe(no_mangle)]
 pub extern "C" fn fpathconf(_fildes: c_int, name: c_int) -> c_long {
+    #[cfg(stafeto)]
+    if name == _PC_LINK_MAX {
+        return link_max_of(|st| unsafe { sys_stat::fstat(_fildes, st) });
+    }
     pc(name)
 }
 
@@ -115,8 +147,13 @@ pub extern "C" fn fpathconf(_fildes: c_int, name: c_int) -> c_long {
 /// `name` is invalid, returns `-1` and sets errno to indicate the error.
 ///
 /// # Implementation
-/// `_path` is ignored.
+/// `_path` is ignored except for `_PC_LINK_MAX`, which is 1 on the stafeto layered root and
+/// `/data` (no hard links there) and fails with the error of `stat`.
 #[unsafe(no_mangle)]
 pub extern "C" fn pathconf(_path: *const c_char, name: c_int) -> c_long {
+    #[cfg(stafeto)]
+    if name == _PC_LINK_MAX {
+        return link_max_of(|st| unsafe { sys_stat::stat(_path, st) });
+    }
     pc(name)
 }

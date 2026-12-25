@@ -12,11 +12,11 @@ use core::{ptr, sync::atomic::{AtomicU32, Ordering}};
 use crate::{
     c_str::CStr,
     header::{
-        errno::{EBADF, EINVAL, EMSGSIZE, ENOSYS},
+        errno::{EBADF, EINVAL, EMSGSIZE, ENOSYS, ETIMEDOUT},
         fcntl::O_NONBLOCK,
         pthread::{pthread_create, pthread_detach},
         signal::{SIGEV_NONE, SIGEV_SIGNAL, SIGEV_THREAD, sigevent, sigqueue, sigval},
-        time::{CLOCK_REALTIME, nanosleep, timespec},
+        time::{CLOCK_REALTIME, nanosleep, realtime_reached, timespec},
         unistd::{close, getpid},
     },
     platform::{
@@ -187,11 +187,31 @@ pub unsafe extern "C" fn mq_timedsend(
     if abstime.is_null() {
         return fail(EINVAL);
     }
-    let deadline = match ipc::deadline(unsafe { &*abstime }, CLOCK_REALTIME) {
-        Ok(deadline) => deadline,
-        Err(errno) => return fail(errno),
-    };
-    unsafe { send(mqdes, msg_ptr, msg_len, msg_prio, deadline) }
+    // SAFETY: not null, and the caller's promise.
+    let abstime = unsafe { &*abstime };
+    // SAFETY: the caller's promise for the message.
+    timed(abstime, |deadline| unsafe { send(mqdes, msg_ptr, msg_len, msg_prio, deadline) })
+}
+
+/// A call with a deadline of CLOCK_REALTIME: `call` waits until a time of CLOCK_MONOTONIC,
+/// and waits again while the calendar has not reached `abstime`.
+fn timed<T: PartialEq + From<i8>>(abstime: &timespec, mut call: impl FnMut(u64) -> T) -> T {
+    loop {
+        let deadline = match ipc::deadline(abstime, CLOCK_REALTIME) {
+            Ok(deadline) => deadline,
+            Err(errno) => {
+                platform::ERRNO.set(errno);
+                return T::from(-1);
+            }
+        };
+        let done = call(deadline);
+        if done != T::from(-1)
+            || platform::ERRNO.get() != ETIMEDOUT
+            || realtime_reached(abstime)
+        {
+            return done;
+        }
+    }
 }
 
 unsafe fn receive(
@@ -242,11 +262,10 @@ pub unsafe extern "C" fn mq_timedreceive(
     if abstime.is_null() {
         return fail(EINVAL) as ssize_t;
     }
-    let deadline = match ipc::deadline(unsafe { &*abstime }, CLOCK_REALTIME) {
-        Ok(deadline) => deadline,
-        Err(errno) => return fail(errno) as ssize_t,
-    };
-    unsafe { receive(mqdes, msg_ptr, msg_len, msg_prio, deadline) }
+    // SAFETY: not null, and the caller's promise.
+    let abstime = unsafe { &*abstime };
+    // SAFETY: the caller's promise for the message.
+    timed(abstime, |deadline| unsafe { receive(mqdes, msg_ptr, msg_len, msg_prio, deadline) })
 }
 
 fn fill(attr: &mut mq_attr, words: &[u64]) {

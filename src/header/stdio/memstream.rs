@@ -138,23 +138,26 @@ impl FILE {
                 true
             }
             MemKind::Dynamic { bufp, sizep } => {
-                let len = (*pos).min(data.len());
-                let new = unsafe { stdlib::realloc((*bufp).cast(), len + 1) };
+                // The buffer holds all the data and a NUL after it; the size
+                // is the smaller of the position and the length of the data.
+                let end = data.len();
+                let size = (*pos).min(end);
+                let new = unsafe { stdlib::realloc((*bufp).cast(), end + 1) };
                 if new.is_null() {
                     return false;
                 }
                 let new = new.cast::<u8>();
                 unsafe {
-                    new.copy_from_nonoverlapping(data.as_ptr(), len);
-                    *new.add(len) = 0;
+                    new.copy_from_nonoverlapping(data.as_ptr(), end);
+                    *new.add(end) = 0;
                     *bufp = new.cast();
-                    *sizep = len;
+                    *sizep = size;
                 }
                 true
             }
             MemKind::Wide { bufp, sizep } => {
-                let len = (*pos).min(data.len());
-                let chars = wide_chars(&data[..len]);
+                let size = wide_chars(&data[..(*pos).min(data.len())]).len();
+                let chars = wide_chars(data);
                 let bytes = (chars.len() + 1) * core::mem::size_of::<wchar_t>();
                 let new = unsafe { stdlib::realloc((*bufp).cast(), bytes) };
                 if new.is_null() {
@@ -165,7 +168,7 @@ impl FILE {
                     new.copy_from_nonoverlapping(chars.as_ptr(), chars.len());
                     *new.add(chars.len()) = 0;
                     *bufp = new;
-                    *sizep = chars.len();
+                    *sizep = size;
                 }
                 true
             }

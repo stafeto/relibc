@@ -34,18 +34,16 @@ impl Default for RlctAttr {
             guardsize: <crate::platform::Sys as crate::platform::Pal>::getpagesize(),
             // TODO
             stack: 0,
-            // stafeto commits a stack's pages when it maps them, from the
-            // process's quota: a default thread takes 64 KiB, the layer's
-            // default before relibc.
+            // stafeto's stack is a lazy object: its pages take their frames,
+            // and the process's quota pays for them, when a thread touches
+            // them, but for the top 64 KiB, which the layer takes at once
+            // (kernel decision lazy). The default is 128 KiB, as in musl.
             #[cfg(stafeto)]
-            stacksize: 64 * 1024,
+            stacksize: 128 * 1024,
             // TODO
             #[cfg(not(stafeto))]
             stacksize: 1024 * 1024,
-            param: sched_param::with_priority(0),
-            reserved: [0; 2],
-            #[cfg(target_pointer_width = "32")]
-            _pad: [0; 12],
+            priority: 0,
         }
     }
 }
@@ -153,7 +151,7 @@ pub unsafe extern "C" fn pthread_attr_getschedparam(
     attr: *const pthread_attr_t,
     param: *mut sched_param,
 ) -> c_int {
-    unsafe { param.write((*attr.cast::<RlctAttr>()).param) };
+    unsafe { param.write((*attr.cast::<RlctAttr>()).param()) };
     0
 }
 
@@ -305,17 +303,12 @@ pub unsafe extern "C" fn pthread_attr_setdetachstate(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pthread_attr_setguardsize(
     attr: *mut pthread_attr_t,
-    guardsize: c_int,
+    guardsize: size_t,
 ) -> c_int {
-    if guardsize < 0 {
-        crate::header::errno::EINVAL
-    } else {
-        unsafe {
-            (*attr.cast::<RlctAttr>()).guardsize =
-                usize::try_from(guardsize).expect("already checked for negative values");
-        }
-        0
+    unsafe {
+        (*attr.cast::<RlctAttr>()).guardsize = guardsize;
     }
+    0
 }
 
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/pthread_attr_setinheritsched.html>.
@@ -371,7 +364,7 @@ pub unsafe extern "C" fn pthread_attr_setschedparam(
         return crate::header::errno::EINVAL;
     }
     unsafe {
-        (*attr.cast::<RlctAttr>()).param = priority;
+        (*attr.cast::<RlctAttr>()).priority = priority.sched_priority;
     }
     0
 }

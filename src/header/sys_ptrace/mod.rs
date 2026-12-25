@@ -4,7 +4,7 @@
 
 use crate::{
     error::ResultExt,
-    platform::{PalPtrace, Sys, types::c_int},
+    platform::{PalPtrace, Sys, types::{c_int, c_long}},
 };
 
 /// Indicate that this process is to be traced by its parent.
@@ -66,7 +66,7 @@ pub const PTRACE_SYSEMU_SINGLESTEP: c_int = 32;
 ///
 /// Currently only implemented on x86_64.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ptrace(request: c_int, mut __valist: ...) -> c_int {
+pub unsafe extern "C" fn ptrace(request: c_int, mut __valist: ...) -> c_long {
     // Musl also just grabs the arguments from the varargs...
     unsafe {
         Sys::ptrace(
@@ -76,5 +76,5 @@ pub unsafe extern "C" fn ptrace(request: c_int, mut __valist: ...) -> c_int {
             __valist.next_arg(),
         )
     }
-    .or_minus_one_errno()
+    .or_minus_one_errno() as c_long
 }

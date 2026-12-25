@@ -1,0 +1,12 @@
+include_guard = "_RELIBC_SYS_XATTR_H"
+after_includes = """
+#include <bits/size-t.h>
+#include <bits/ssize-t.h>
+"""
+language = "C"
+style = "Tag"
+no_includes = true
+cpp_compat = true
+
+[enum]
+prefix_with_name = true

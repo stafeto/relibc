@@ -64,6 +64,7 @@ pub const SA_RESTART: usize = 0x1000_0000;
 pub const SA_NODEFER: usize = 0x4000_0000;
 /// Causes signal dispositions to be set to `SIG_DFL` on entry to signal
 /// handlers.
+/// cbindgen:ignore
 pub const SA_RESETHAND: usize = 0x8000_0000;
 /// Non-POSIX, see <https://www.man7.org/linux/man-pages/man2/sigaction.2.html>.
 ///
@@ -153,7 +154,9 @@ pub struct mcontext {
     pub sp: c_ulonglong,
     pub pc: c_ulonglong,
     pub pstate: c_ulonglong,
-    pub __reserved: [c_uchar; 4096],
+    /// musl's `__reserved` is aligned to 16: it stands at 288.
+    pub __pad: [c_uchar; 8],
+    pub __reserved: [c_ulonglong; 512],
 }
 
 // The layouts the kernel uses: those of the libc crate for this target.
@@ -170,4 +173,5 @@ const _: () = {
     assert!(offset_of!(mcontext, sp) == offset_of!(libc::mcontext_t, sp));
     assert!(offset_of!(mcontext, pc) == offset_of!(libc::mcontext_t, pc));
     assert!(offset_of!(mcontext, pstate) == offset_of!(libc::mcontext_t, pstate));
+    assert!(offset_of!(mcontext, __reserved) == 288);
 };

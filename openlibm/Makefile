@@ -25,7 +25,7 @@ DIR=test
 
 $(foreach dir,$(SUBDIRS),$(eval $(call INC_template,$(dir))))
 
-DUPLICATE_NAMES = $(filter $(patsubst %.S,%,$($(ARCH)_SRCS)),$(patsubst %.c,%,$(src_SRCS)))
+DUPLICATE_NAMES = $(filter $(patsubst %.c,%,$(patsubst %.S,%,$($(ARCH)_SRCS))),$(patsubst %.c,%,$(src_SRCS)))
 DUPLICATE_SRCS = $(addsuffix .c,$(DUPLICATE_NAMES))
 
 OBJS =  $(patsubst %.f,%.f.o,\

@@ -9,11 +9,16 @@
 use crate::{
     c_str::CStr,
     error::ResultExt,
-    header::{sys_select::timeval, time::timespec},
+    header::{
+        errno::EINVAL,
+        sys_select::timeval,
+        sys_timex::{ADJ_OFFSET_SINGLESHOT, ADJ_OFFSET_SS_READ, adjtimex, timex},
+        time::timespec,
+    },
     out::Out,
     platform::{
         Pal, PalSignal, Sys,
-        types::{c_char, c_int, c_long},
+        types::{c_char, c_int, c_long, c_uint},
     },
 };
 
@@ -90,6 +95,38 @@ pub unsafe extern "C" fn gettimeofday(tp: *mut timeval, tzp: *mut timezone) -> c
     Sys::gettimeofday(unsafe { Out::nonnull(tp) }, unsafe { Out::nullable(tzp) })
         .map(|()| 0)
         .or_minus_one_errno()
+}
+
+/// Non-POSIX, see <https://man7.org/linux/man-pages/man3/adjtime.3.html>: corrects
+/// CLOCK_REALTIME by `delta` at 500 ppm. `old` gets what was left of the correction before.
+///
+/// # Safety
+/// `delta` is null or readable and `old` null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn adjtime(delta: *const timeval, old: *mut timeval) -> c_int {
+    // SAFETY: a zero `struct timex` is valid.
+    let mut tx: timex = unsafe { core::mem::zeroed() };
+    tx.modes = ADJ_OFFSET_SS_READ as c_uint;
+    // SAFETY: the caller's promise.
+    if let Some(delta) = unsafe { delta.as_ref() } {
+        // The bounds of musl.
+        if delta.tv_sec > 1000 || delta.tv_sec < -1000 || delta.tv_usec > 1_000_000_000 {
+            crate::platform::ERRNO.set(EINVAL);
+            return -1;
+        }
+        tx.offset = delta.tv_sec as c_long * 1_000_000 + delta.tv_usec as c_long;
+        tx.modes = ADJ_OFFSET_SINGLESHOT as c_uint;
+    }
+    // SAFETY: `tx` is writable.
+    if unsafe { adjtimex(&raw mut tx) } < 0 {
+        return -1;
+    }
+    // SAFETY: the caller's promise.
+    if let Some(old) = unsafe { old.as_mut() } {
+        old.tv_sec = (tx.offset.div_euclid(1_000_000)) as _;
+        old.tv_usec = (tx.offset.rem_euclid(1_000_000)) as _;
+    }
+    0
 }
 
 // `select()` declared in `sys/select.h`, as specified in modern POSIX

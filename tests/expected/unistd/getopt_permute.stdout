@@ -1,0 +1,13 @@
+i (null)
+optind 2: p -i 1,2d input
+e script
+n (null)
+optind 4: p -e script -n x y z
+n (null)
+e script
+optind 3: p -ne script x y
+f f
+v (null)
+optind 4: p --file f --verbose x y
+optind 2: p -- x -n
+optind 1: p x -n

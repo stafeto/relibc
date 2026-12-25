@@ -1047,6 +1047,15 @@ pub(crate) fn timespec_realtime_to_monotonic(abstime: &timespec) -> Result<times
     Ok(relative)
 }
 
+/// Whether CLOCK_REALTIME has reached `abstime`. A wait for a time of the calendar sleeps on
+/// CLOCK_MONOTONIC and may end ahead of a calendar that is slewed or set back: POSIX has it end
+/// when the clock reaches the time, so the caller waits again.
+pub(crate) fn realtime_reached(abstime: &timespec) -> bool {
+    let mut now = timespec::default();
+    unsafe { clock_gettime(CLOCK_REALTIME, &raw mut now) };
+    (now.tv_sec, now.tv_nsec) >= (abstime.tv_sec, abstime.tv_nsec)
+}
+
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/strftime_l.html>.
 ///
 /// # Safety

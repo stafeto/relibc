@@ -68,7 +68,8 @@ pub fn read(fd: c_int, buf: &mut [u8]) -> Result<usize, Errno> {
         let from = (*pos).min(data.len());
         let n = buf.len().min(data.len() - from);
         buf[..n].copy_from_slice(&data[from..from + n]);
-        *pos = from + n;
+        // A position past the data stays where it is.
+        *pos += n;
         n
     })
 }

@@ -96,3 +96,10 @@ __fpclassifyl(long double e)
 }
 #endif
 
+
+/* musl's name of __fpclassifyd: its fpclassify macro calls it for a double. */
+OLM_DLLEXPORT int
+__fpclassify(double d)
+{
+	return __fpclassifyd(d);
+}

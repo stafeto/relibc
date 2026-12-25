@@ -33,6 +33,12 @@ int main(void)
 
 	assert(inet_pton(AF_INET, input = "1.2.3.0x4", ip) == 0);
 
+	assert(inet_pton(AF_INET, input = "1.2.03.4", ip) == 0);
+
+	assert(inet_pton(AF_INET, input = "+1.2.3.4", ip) == 0);
+
+	assert(inet_pton(AF_INET, input = "1.2.3.4.", ip) == 0);
+
 	assert(inet_pton(AF_INET, input = "1.2.3", ip) == 0);
 
 	assert(inet_pton(AF_INET, input = "1.2", ip) == 0);
@@ -203,6 +209,34 @@ int main(void)
 
 	input = "::01234";
 	assert(inet_pton(AF_INET6, input, ip6) == 0);
+
+	input = "1:2:3:4:5:6:1.2.3.4";
+	assert(inet_pton(AF_INET6, input, ip6) == 1);
+	assert(ip6[11] == 6 && ip6[12] == 1 && ip6[15] == 4);
+
+	input = "::1";
+	assert(inet_pton(AF_INET6, input, ip6) == 1);
+	assert(ip6[14] == 0 && ip6[15] == 1);
+
+	input = "1::";
+	assert(inet_pton(AF_INET6, input, ip6) == 1);
+	assert(ip6[0] == 0 && ip6[1] == 1 && ip6[15] == 0);
+
+	input = "1:2:3:4:5:6:7::";
+	assert(inet_pton(AF_INET6, input, ip6) == 1);
+	assert(ip6[13] == 7 && ip6[15] == 0);
+
+	input = "::1:2:3:4:5:6:7";
+	assert(inet_pton(AF_INET6, input, ip6) == 1);
+	assert(ip6[15] == 7 && ip6[1] == 0);
+
+	assert(inet_pton(AF_INET6, input = ":1:2:3:4:5:6:7", ip6) == 0);
+	assert(inet_pton(AF_INET6, input = "1:2:3:4:5:6:7:", ip6) == 0);
+	assert(inet_pton(AF_INET6, input = "1:2:3:4:5:6:7::8", ip6) == 0);
+	assert(inet_pton(AF_INET6, input = "1:2:3:4:5:1.2.3.4", ip6) == 0);
+	assert(inet_pton(AF_INET6, input = "::1.2.03.4", ip6) == 0);
+	assert(inet_pton(AF_INET6, input = "", ip6) == 0);
+	assert(inet_pton(AF_INET6, input = ":", ip6) == 0);
 
 	input = "1.2.3.4";
 	assert(inet_pton(AF_INET6, input, ip6) == 0);

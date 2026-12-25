@@ -6,16 +6,14 @@ use alloc::vec::Vec;
 use core::{char, ffi::VaList as va_list, mem, ptr, slice};
 
 use crate::{
-    c_str::{WStr, Wide},
+    c_str::WStr,
     header::{
         bits_locale_t::locale_t,
-        ctype::isspace,
         errno::{EILSEQ, EINVAL, ENOMEM, EOVERFLOW, ERANGE},
         stdio::{memstream, *},
         stdlib::{MB_CUR_MAX, MB_LEN_MAX, malloc},
         string,
         time::tm,
-        wchar::reader::Reader,
         wctype::{WEOF, towlower},
     },
     iter::{NulTerminated, NulTerminatedInclusive},
@@ -30,7 +28,6 @@ use crate::{
 
 mod utf8;
 mod wprintf;
-mod wscanf;
 
 pub use utf8::get_char_encoded_length;
 
@@ -107,7 +104,9 @@ pub unsafe fn fgetwc_unlocked(stream: *mut FILE) -> wint_t {
         bytes_read += 1;
 
         if bytes_read == 1 {
-            encoded_length = if let Some(el) = get_char_encoded_length(buf[0]) {
+            encoded_length = if !crate::header::locale::ctype_is_utf8() {
+                1
+            } else if let Some(el) = get_char_encoded_length(buf[0]) {
                 el
             } else {
                 unsafe {
@@ -375,10 +374,19 @@ pub unsafe extern "C" fn vswscanf(
     format: *const wchar_t,
     __valist: va_list,
 ) -> c_int {
+    let mut len = 0;
+    while unsafe { *s.add(len) } != 0 {
+        len += 1;
+    }
+    let input = unsafe { slice::from_raw_parts(s, len) };
+    let format = wide_format(format);
     unsafe {
-        let format = WStr::from_ptr(format);
-        let s = WStr::from_ptr(s);
-        wscanf::scanf(s.into(), format, __valist)
+        crate::header::stdio::scanf::scan(
+            &mut crate::header::stdio::scanf::WideChars::new(input),
+            &format,
+            true,
+            __valist,
+        )
     }
 }
 
@@ -888,44 +896,14 @@ pub unsafe extern "C" fn wcsstr(ws1: *const wchar_t, ws2: *const wchar_t) -> *mu
 
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/wcstod.html>.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn wcstod(mut ptr: *const wchar_t, end: *mut *mut wchar_t) -> c_double {
-    const RADIX: u32 = 10;
+pub unsafe extern "C" fn wcstod(ptr: *const wchar_t, end: *mut *mut wchar_t) -> c_double {
+    unsafe { relibc_wcstod(ptr, end) }
+}
 
-    skipws!(ptr);
-    let negative = unsafe { *ptr } == '-' as wchar_t;
-    if negative {
-        ptr = unsafe { ptr.add(1) };
-    }
-
-    let mut result: c_double = 0.0;
-    while let Some(digit) = char::from_u32(unsafe { *ptr } as _).and_then(|c| c.to_digit(RADIX)) {
-        result *= 10.0;
-        if negative {
-            result -= c_double::from(digit);
-        } else {
-            result += c_double::from(digit);
-        }
-        ptr = unsafe { ptr.add(1) };
-    }
-    if unsafe { *ptr } == '.' as wchar_t {
-        ptr = unsafe { ptr.add(1) };
-
-        let mut scale = 1.0;
-        while let Some(digit) = char::from_u32(unsafe { *ptr } as _).and_then(|c| c.to_digit(RADIX))
-        {
-            scale /= 10.0;
-            if negative {
-                result -= c_double::from(digit) * scale;
-            } else {
-                result += c_double::from(digit) * scale;
-            }
-            ptr = unsafe { ptr.add(1) };
-        }
-    }
-    if !end.is_null() {
-        unsafe { *end = ptr.cast_mut() };
-    }
-    result
+unsafe extern "C" {
+    // The scanner of floating-point text, src/c/floatscan.c.
+    fn relibc_wcstod(ptr: *const wchar_t, end: *mut *mut wchar_t) -> c_double;
+    fn relibc_wcstof(ptr: *const wchar_t, end: *mut *mut wchar_t) -> f32;
 }
 
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/wcstok.html>.
@@ -962,6 +940,77 @@ pub unsafe extern "C" fn wcstok(
         unsafe { *state = end.add(1) };
     }
     wcs
+}
+
+/// The result of reading the integer at the start of a wide string.
+pub struct WcsParse {
+    pub negative: bool,
+    /// The digits as a number, `u64::MAX` after an overflow.
+    pub magnitude: u64,
+    pub overflow: bool,
+    pub invalid_base: bool,
+    /// The first wide character not read, or the start of the string when
+    /// there is no number.
+    pub end: *const wchar_t,
+}
+
+/// Reads white space, a sign, the prefix of the base and the digits, as
+/// `strtol` does (musl's `intscan`): `0x` without a hexadecimal digit after
+/// it ends the number after its zero.
+pub fn wcsto_parse(start: *const wchar_t, base: c_int) -> WcsParse {
+    let at = |p: *const wchar_t, i: usize| unsafe { *p.add(i) } as u32;
+    let digit = |c: u32| char::from_u32(c).and_then(|c| c.to_digit(36));
+    let mut p = start;
+    let mut parsed = WcsParse {
+        negative: false,
+        magnitude: 0,
+        overflow: false,
+        invalid_base: false,
+        end: start,
+    };
+    if base == 1 || !(0..=36).contains(&base) {
+        parsed.invalid_base = true;
+        return parsed;
+    }
+    while char::from_u32(at(p, 0)).is_some_and(|c| c.is_ascii_whitespace()) {
+        p = unsafe { p.add(1) };
+    }
+    if at(p, 0) == '+' as u32 || at(p, 0) == '-' as u32 {
+        parsed.negative = at(p, 0) == '-' as u32;
+        p = unsafe { p.add(1) };
+    }
+    let mut base = base as u32;
+    if (base == 0 || base == 16) && at(p, 0) == '0' as u32 {
+        if (at(p, 1) | 0x20) == 'x' as u32 && digit(at(p, 2)).is_some_and(|d| d < 16) {
+            p = unsafe { p.add(2) };
+            base = 16;
+        } else if base == 0 {
+            base = 8;
+        } else {
+            base = 16;
+        }
+    } else if base == 0 {
+        base = 10;
+    }
+    if !digit(at(p, 0)).is_some_and(|d| d < base) {
+        return parsed;
+    }
+    while let Some(d) = digit(at(p, 0)).filter(|&d| d < base) {
+        match parsed
+            .magnitude
+            .checked_mul(u64::from(base))
+            .and_then(|m| m.checked_add(u64::from(d)))
+        {
+            Some(m) if !parsed.overflow => parsed.magnitude = m,
+            _ => {
+                parsed.overflow = true;
+                parsed.magnitude = u64::MAX;
+            }
+        }
+        p = unsafe { p.add(1) };
+    }
+    parsed.end = p;
+    parsed
 }
 
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/wcstol.html>.
@@ -1168,13 +1217,19 @@ pub unsafe extern "C" fn wcslcat(dst: *mut wchar_t, src: *const wchar_t, size: s
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/wcstof.html>.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn wcstof(ptr: *const wchar_t, end: *mut *mut wchar_t) -> f32 {
-    unsafe { wcstod(ptr, end) as f32 }
+    unsafe { relibc_wcstof(ptr, end) }
 }
 
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/wctob.html>.
 #[unsafe(no_mangle)]
 pub extern "C" fn wctob(c: wint_t) -> c_int {
-    if c <= 0x7F { c as c_int } else { EOF }
+    if c <= 0x7F {
+        c as c_int
+    } else if (0xdf80..=0xdfff).contains(&c) && !crate::header::locale::ctype_is_utf8() {
+        (c - 0xdf00) as c_int
+    } else {
+        EOF
+    }
 }
 
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/wcwidth.html>.
@@ -1261,6 +1316,17 @@ pub unsafe extern "C" fn wmemset(ws: *mut wchar_t, wc: wchar_t, n: size_t) -> *m
     ws
 }
 
+/// The characters of a wide format.
+fn wide_format(format: *const wchar_t) -> Vec<u32> {
+    let mut chars = Vec::new();
+    let mut at = 0;
+    while unsafe { *format.add(at) } != 0 {
+        chars.push(unsafe { *format.add(at) } as u32);
+        at += 1;
+    }
+    chars
+}
+
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/vfwscanf.html>.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vfwscanf(
@@ -1274,12 +1340,8 @@ pub unsafe extern "C" fn vfwscanf(
     }
 
     let f: &mut FILE = &mut file;
-    let reader: Reader<Wide> = f.into();
-
-    unsafe {
-        let format = WStr::from_ptr(format);
-        wscanf::scanf(reader, format, __valist)
-    }
+    let format = wide_format(format);
+    unsafe { crate::header::stdio::scanf::scan(&mut crate::header::stdio::scanf::WideStream(f), &format, true, __valist) }
 }
 
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/vwscanf.html>.

@@ -9,7 +9,7 @@ use crate::{
     error::Errno,
     header::{sched::sched_param, time::timespec},
     platform::types::{
-        c_int, c_uchar, c_uint, c_void, clockid_t, pthread_attr_t, pthread_barrier_t,
+        c_char, c_int, c_uchar, c_uint, c_void, clockid_t, pthread_attr_t, pthread_barrier_t,
         pthread_barrierattr_t, pthread_key_t, pthread_mutex_t, pthread_mutexattr_t, pthread_once_t,
         pthread_rwlock_t, pthread_rwlockattr_t, pthread_t, size_t,
     },
@@ -29,43 +29,51 @@ pub(crate) struct RlctAttr {
     pub inheritsched: c_uchar,
     pub schedpolicy: c_uchar,
     pub scope: c_uchar,
+    /// The priority of the scheduling parameter (the policies SCHED_OTHER,
+    /// SCHED_FIFO and SCHED_RR read it alone: SCHED_SPORADIC is refused, so
+    /// the other members of `sched_param` need no room here).
+    pub priority: c_int,
     pub guardsize: size_t,
     pub stacksize: size_t,
     pub stack: size_t,
-    pub param: sched_param,
-    /// Reserved for later members (a CPU mask, a signal mask), so that they
-    /// need no new ABI series. Zeroed by `pthread_attr_init`.
-    pub reserved: [u64; 2],
-    #[cfg(target_pointer_width = "32")]
-    _pad: [u8; 12],
+}
+
+impl RlctAttr {
+    /// The scheduling parameter of the attributes: the priority and zero in
+    /// every other member.
+    pub(crate) const fn param(&self) -> sched_param {
+        sched_param::with_priority(self.priority)
+    }
 }
 
 pub const PTHREAD_BARRIER_SERIAL_THREAD: c_int = -1;
 
-pub const PTHREAD_CANCEL_ASYNCHRONOUS: c_int = 0;
-pub const PTHREAD_CANCEL_ENABLE: c_int = 1;
-pub const PTHREAD_CANCEL_DEFERRED: c_int = 2;
-pub const PTHREAD_CANCEL_DISABLE: c_int = 3;
+// The values of musl 1.2.5 for aarch64 (series 0.10): programs built for musl
+// carry them as constants.
+pub const PTHREAD_CANCEL_ENABLE: c_int = 0;
+pub const PTHREAD_CANCEL_DISABLE: c_int = 1;
+pub const PTHREAD_CANCEL_DEFERRED: c_int = 0;
+pub const PTHREAD_CANCEL_ASYNCHRONOUS: c_int = 1;
 pub const PTHREAD_CANCELED: *mut c_void = (!0_usize) as *mut c_void;
 
-pub const PTHREAD_CREATE_DETACHED: c_int = 0;
-pub const PTHREAD_CREATE_JOINABLE: c_int = 1;
+pub const PTHREAD_CREATE_JOINABLE: c_int = 0;
+pub const PTHREAD_CREATE_DETACHED: c_int = 1;
 
 /// Specifies that the thread scheduling attributes shall be set to the
 /// corresponding values from this attributes object.
-pub const PTHREAD_EXPLICIT_SCHED: c_int = 0;
+pub const PTHREAD_EXPLICIT_SCHED: c_int = 1;
 /// Specifies that the thread scheduling attributes shall be inherited from the
 /// creating thread, and the scheduling attributes in the `attr` argument shall
 /// be ignored.
-pub const PTHREAD_INHERIT_SCHED: c_int = 1;
+pub const PTHREAD_INHERIT_SCHED: c_int = 0;
 
-pub const PTHREAD_MUTEX_DEFAULT: c_int = 0;
-pub const PTHREAD_MUTEX_ERRORCHECK: c_int = 1;
-pub const PTHREAD_MUTEX_NORMAL: c_int = 2;
-pub const PTHREAD_MUTEX_RECURSIVE: c_int = 3;
+pub const PTHREAD_MUTEX_NORMAL: c_int = 0;
+pub const PTHREAD_MUTEX_DEFAULT: c_int = PTHREAD_MUTEX_NORMAL;
+pub const PTHREAD_MUTEX_RECURSIVE: c_int = 1;
+pub const PTHREAD_MUTEX_ERRORCHECK: c_int = 2;
 
-pub const PTHREAD_MUTEX_ROBUST: c_int = 0;
-pub const PTHREAD_MUTEX_STALLED: c_int = 1;
+pub const PTHREAD_MUTEX_STALLED: c_int = 0;
+pub const PTHREAD_MUTEX_ROBUST: c_int = 1;
 
 pub const PTHREAD_PRIO_INHERIT: c_int = 1;
 
@@ -77,13 +85,13 @@ pub const PTHREAD_PRIO_PROTECT: c_int = 2;
 /// access to the memory where the condition variable is allocated, even if the
 /// condition variable is allocated in memory that is shared by multiple
 /// processes.
-pub const PTHREAD_PROCESS_SHARED: c_int = 0;
-pub const PTHREAD_PROCESS_PRIVATE: c_int = 1;
+pub const PTHREAD_PROCESS_PRIVATE: c_int = 0;
+pub const PTHREAD_PROCESS_SHARED: c_int = 1;
 
 /// Signifies process scheduling contention scope.
-pub const PTHREAD_SCOPE_PROCESS: c_int = 0;
+pub const PTHREAD_SCOPE_SYSTEM: c_int = 0;
 /// Signifies system scheduling contention scope.
-pub const PTHREAD_SCOPE_SYSTEM: c_int = 1;
+pub const PTHREAD_SCOPE_PROCESS: c_int = 1;
 
 pub mod attr;
 pub use self::attr::*;
@@ -321,16 +329,20 @@ pub unsafe extern "C" fn pthread_setschedprio(thread: pthread_t, prio: c_int) ->
 
 /// glibc's `pthread_setaffinity_np`. stafeto keeps one mask for the whole
 /// process (`sched_setaffinity`): the threads made after the call go where it
-/// allows.
+/// allows. A thread other than the caller has no mask of its own, so the call
+/// answers ENOTSUP for it.
 ///
 /// # Safety
 /// `mask` points to `size` bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pthread_setaffinity_np(
-    _thread: pthread_t,
+    thread: pthread_t,
     size: size_t,
     mask: *const crate::header::sched::cpu_set_t,
 ) -> c_int {
+    if thread != unsafe { pthread_self() } {
+        return crate::header::errno::ENOTSUP;
+    }
     if mask.is_null() || size == 0 {
         return crate::header::errno::EFAULT;
     }
@@ -340,16 +352,20 @@ pub unsafe extern "C" fn pthread_setaffinity_np(
     }
 }
 
-/// glibc's `pthread_getaffinity_np`: the mask of the process.
+/// glibc's `pthread_getaffinity_np`: the mask of the process, asked for by a
+/// thread about itself (another thread has no mask of its own: ENOTSUP).
 ///
 /// # Safety
 /// `mask` points to `size` bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pthread_getaffinity_np(
-    _thread: pthread_t,
+    thread: pthread_t,
     size: size_t,
     mask: *mut crate::header::sched::cpu_set_t,
 ) -> c_int {
+    if thread != unsafe { pthread_self() } {
+        return crate::header::errno::ENOTSUP;
+    }
     if mask.is_null() || size == 0 {
         return crate::header::errno::EFAULT;
     }
@@ -418,9 +434,9 @@ pub(crate) fn with_cleanup<R>(
     result
 }
 
+/// Runs the cleanup handlers of pthread_cleanup_push first, then the
+/// destructors of the thread-local objects of C++.
 pub(crate) unsafe fn run_destructor_stack() {
-    unsafe { crate::cxa::__cxa_thread_finalize() };
-
     let mut ptr = CLEANUP_LL_HEAD.get();
 
     while !ptr.is_null() {
@@ -429,4 +445,23 @@ pub(crate) unsafe fn run_destructor_stack() {
 
         (entry.routine)(entry.arg);
     }
+
+    unsafe { crate::cxa::__cxa_thread_finalize() };
+}
+
+/// Non-POSIX (GNU). stafeto keeps no thread names: the call fails with ENOSYS, which Rust's
+/// `thread::Builder::name` ignores.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pthread_setname_np(_thread: pthread_t, _name: *const c_char) -> c_int {
+    crate::header::errno::ENOSYS
+}
+
+/// Non-POSIX (GNU). Fails with ENOSYS (see `pthread_setname_np`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pthread_getname_np(
+    _thread: pthread_t,
+    _name: *mut c_char,
+    _len: size_t,
+) -> c_int {
+    crate::header::errno::ENOSYS
 }

@@ -59,6 +59,10 @@ impl Dns {
     }
 
     pub fn parse(data: &[u8]) -> Result<Self, String> {
+        Self::parse_reply(data, false)
+    }
+
+    pub(super) fn parse_reply(data: &[u8], truncated: bool) -> Result<Self, String> {
         let mut i = 0;
 
         macro_rules! pop_u8 {
@@ -122,14 +126,23 @@ impl Dns {
 
         let mut answers = Vec::new();
         for _answer_i in 0..answers_len {
-            answers.push(DnsAnswer {
-                name: pop_name!(),
-                a_type: pop_n16!(),
-                a_class: pop_n16!(),
-                ttl_a: pop_n16!(),
-                ttl_b: pop_n16!(),
-                data: pop_data!(),
-            });
+            let answer = (|| -> Result<DnsAnswer, String> {
+                Ok(DnsAnswer {
+                    name: pop_name!(),
+                    a_type: pop_n16!(),
+                    a_class: pop_n16!(),
+                    ttl_a: pop_n16!(),
+                    ttl_b: pop_n16!(),
+                    data: pop_data!(),
+                })
+            })();
+            match answer {
+                Ok(record) => answers.push(record),
+                // Keep complete UDP records if the TCP retry fails. The
+                // header and question must always parse in full.
+                Err(_) if truncated => break,
+                Err(e) => return Err(e),
+            }
         }
 
         Ok(Dns {
@@ -219,7 +232,11 @@ mod tests {
         let long = format!("{0}.{0}.{0}.{1}", "a".repeat(63), "a".repeat(61));
         assert_eq!(long.len(), 253);
         assert!(valid_name(&long));
-        assert!(!valid_name(&format!("{0}.{0}.{0}.{1}", "a".repeat(63), "a".repeat(62))));
+        assert!(!valid_name(&format!(
+            "{0}.{0}.{0}.{1}",
+            "a".repeat(63),
+            "a".repeat(62)
+        )));
     }
 
     #[test]

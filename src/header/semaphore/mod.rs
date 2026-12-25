@@ -2,7 +2,7 @@
 //!
 //! See <https://pubs.opengroup.org/onlinepubs/9799919799/basedefs/semaphore.h.html>.
 
-use core::sync::atomic::{AtomicPtr, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 
 use crate::{
     c_str::CStr,
@@ -14,13 +14,13 @@ use crate::{
     },
     platform::{
         self, ipc,
-        types::{c_char, c_int, c_long, c_uint, clockid_t, mode_t},
+        types::{c_char, c_int, c_uint, clockid_t, mode_t},
     },
     sync::Mutex,
 };
 
 /// {SEM_VALUE_MAX}: the value of a semaphore at most.
-pub const SEM_VALUE_MAX: c_int = 32767;
+pub const SEM_VALUE_MAX: c_int = 2147483647;
 /// The value `sem_open` returns for a failure (SEM_FAILED of the header is 0).
 const SEM_FAILED: *mut sem_t = core::ptr::null_mut();
 
@@ -29,30 +29,21 @@ const SEM_FAILED: *mut sem_t = core::ptr::null_mut();
 /// keeps the value. One entry for each semaphore, whatever the count of opens.
 const NAMED_MAX: usize = 16;
 
-/// What is known of an open named semaphore: its id in the service and how
-/// many times this process opened it.
-#[derive(Clone, Copy)]
-struct Meta {
-    used: bool,
-    id: u64,
-    opens: u32,
-}
-
 /// The `sem_t` the process holds for each: a place with a fixed address,
-/// which names the entry of META. No lock is taken to tell whether a `sem_t`
+/// which names the entry of `IDS`. No lock is taken to tell whether a `sem_t`
 /// is one of these, so that the calls on other semaphores stay what they were.
 struct Cells([core::cell::UnsafeCell<sem_t>; NAMED_MAX]);
 // SAFETY: the cells are never read or written here, only their addresses used.
 unsafe impl Sync for Cells {}
 
 static CELLS: Cells = Cells([const { core::cell::UnsafeCell::new(sem_t { align: 0 }) }; NAMED_MAX]);
-static META: Mutex<[Meta; NAMED_MAX]> = Mutex::new(
-    [Meta {
-        used: false,
-        id: 0,
-        opens: 0,
-    }; NAMED_MAX],
-);
+/// The id in the service of each open entry plus one, 0 for a free entry.
+/// Written under `OPENS`, read with no lock: `sem_post` is async-signal-safe,
+/// so a handler may post while its thread holds `OPENS`.
+static IDS: [AtomicU64; NAMED_MAX] = [const { AtomicU64::new(0) }; NAMED_MAX];
+/// How many times this process opened each entry. The lock orders the writers
+/// of `IDS`.
+static OPENS: Mutex<[u32; NAMED_MAX]> = Mutex::new([0; NAMED_MAX]);
 
 /// The entry a `sem_t` is, by its address alone.
 fn cell_of(sem: *mut sem_t) -> Option<usize> {
@@ -114,18 +105,23 @@ fn named_value(id: u64, sval: *mut c_int) -> c_int {
 /// The id of the named semaphore a `sem_t` is, or None for another.
 fn named_id(sem: *mut sem_t) -> Option<u64> {
     let index = cell_of(sem)?;
-    let meta = META.lock();
-    meta[index].used.then(|| meta[index].id)
+    // Deliberate breakage: a lookup under the lock of the writers.
+    #[cfg(feature = "break-sem-named-lock")]
+    let _opens = OPENS.lock();
+    IDS[index].load(Ordering::Acquire).checked_sub(1)
 }
 
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/basedefs/semaphore.h.html>.
-// TODO: Statically verify size and align
+// The size and the alignment are those of musl 1.2.5 for aarch64.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub union sem_t {
-    pub size: [c_char; 4],
-    pub align: c_long,
+    pub size: [c_char; 32],
+    pub align: c_int,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::size_of::<sem_t>() == 32 && core::mem::align_of::<sem_t>() == 4);
 pub type RlctSempahore = crate::sync::Semaphore;
 
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/sem_close.html>.
@@ -137,10 +133,10 @@ pub unsafe extern "C" fn sem_close(sem: *mut sem_t) -> c_int {
     };
     let _ = ipc::ipc(ipc::op::NSEM_CLOSE, &[id], ipc::NO_CRED, &[], &mut [], ipc::NO_DEADLINE);
     let index = cell_of(sem).expect("a named semaphore");
-    let mut meta = META.lock();
-    meta[index].opens -= 1;
-    if meta[index].opens == 0 {
-        meta[index].used = false;
+    let mut opens = OPENS.lock();
+    opens[index] -= 1;
+    if opens[index] == 0 {
+        IDS[index].store(0, Ordering::Release);
     }
     0
 }
@@ -219,27 +215,35 @@ pub unsafe extern "C" fn sem_open(name: *const c_char, oflag: c_int, mut __valis
         }
     };
     PUBLISHED.store((&raw const HOOKS).cast_mut(), Ordering::Release);
-    let mut meta = META.lock();
-    if let Some(index) = meta.iter().position(|n| n.used && n.id == id) {
-        meta[index].opens += 1;
+    let mut opens = OPENS.lock();
+    let named = |wanted| IDS.iter().position(|n| n.load(Ordering::Relaxed) == wanted);
+    if let Some(index) = named(id + 1) {
+        opens[index] += 1;
         return CELLS.0[index].get();
     }
-    match meta.iter().position(|n| !n.used) {
+    match named(0) {
         Some(index) => {
-            meta[index] = Meta {
-                used: true,
-                id,
-                opens: 1,
-            };
+            opens[index] = 1;
+            IDS[index].store(id + 1, Ordering::Release);
             CELLS.0[index].get()
         }
         None => {
-            drop(meta);
+            drop(opens);
             let _ = ipc::ipc(ipc::op::NSEM_CLOSE, &[id], ipc::NO_CRED, &[], &mut [], ipc::NO_DEADLINE);
             platform::ERRNO.set(errno::EMFILE);
             SEM_FAILED
         }
     }
+}
+
+/// cbindgen:ignore
+/// For stafeto's probes: runs `run` while this thread holds the lock of the
+/// named semaphores, the state `sem_open` and `sem_close` are in for a moment.
+#[cfg(all(stafeto, feature = "probe-sem-locked"))]
+#[unsafe(no_mangle)]
+pub extern "C" fn stafeto_probe_sem_locked(run: extern "C" fn()) {
+    let _opens = OPENS.lock();
+    run();
 }
 
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/sem_post.html>.
@@ -250,9 +254,12 @@ pub unsafe extern "C" fn sem_post(sem: *mut sem_t) -> c_int {
     {
         return (h.post)(id);
     }
-    unsafe { get(sem) }.post(1);
-
-    0
+    if unsafe { get(sem) }.post() {
+        0
+    } else {
+        platform::ERRNO.set(errno::EOVERFLOW);
+        -1
+    }
 }
 
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/sem_trywait.html>.
@@ -381,11 +388,24 @@ fn named_timed(id: u64, clock: clockid_t, abstime: *const timespec) -> c_int {
         platform::ERRNO.set(errno::EINVAL);
         return -1;
     }
-    match ipc::deadline(unsafe { &*abstime }, clock) {
-        Ok(deadline) => named_wait(id, 0, deadline),
-        Err(e) => {
-            platform::ERRNO.set(e);
-            -1
+    // SAFETY: not null, and the caller's promise.
+    let abstime = unsafe { &*abstime };
+    loop {
+        let deadline = match ipc::deadline(abstime, clock) {
+            Ok(deadline) => deadline,
+            Err(e) => {
+                platform::ERRNO.set(e);
+                return -1;
+            }
+        };
+        let waited = named_wait(id, 0, deadline);
+        // The calendar is behind the wait: wait for the rest.
+        if waited == 0
+            || platform::ERRNO.get() != errno::ETIMEDOUT
+            || clock != time::CLOCK_REALTIME
+            || time::realtime_reached(abstime)
+        {
+            return waited;
         }
     }
 }

@@ -46,6 +46,8 @@ __ieee754_asinf(float x)
 	    return (x-x)/(x-x);		/* asin(|x|>1) is NaN */
 	} else if (ix<0x3f000000) {	/* |x|<0.5 */
 	    if(ix<0x39800000) {		/* |x| < 2**-12 */
+		if(ix<0x00800000)	/* subnormal x: raise underflow */
+		    OLM_FORCE_EVAL(x*x);
 		if(huge+x>one) return x;/* return x with inexact if x!=0*/
 	    }
 	    t = x*x;

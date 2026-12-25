@@ -42,7 +42,12 @@ pub struct msqid_ds {
     pub msg_qbytes: msglen_t,
     pub msg_lspid: pid_t,
     pub msg_lrpid: pid_t,
+    // The layout of musl 1.2.5 for aarch64 (series 0.10): 120 bytes.
+    pub __unused: [c_ulong; 2],
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::size_of::<msqid_ds>() == 120);
 
 fn fail(errno: c_int) -> c_int {
     platform::ERRNO.set(errno);

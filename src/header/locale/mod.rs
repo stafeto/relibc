@@ -51,6 +51,28 @@ pub unsafe extern "C" fn localeconv() -> *mut lconv {
     }
 }
 
+/// Whether the multibyte encoding of the calling thread is UTF-8: every `LC_CTYPE` locale
+/// but `"C"` and `"POSIX"`, as in musl. The locale `"C"` (the start of every program) and
+/// `"POSIX"` have the single-byte encoding of musl: `MB_CUR_MAX` is 1 and a byte above 0x7f is the wide character
+/// 0xdf00 plus the byte.
+pub(crate) fn ctype_is_utf8() -> bool {
+    // SAFETY: the locale pointers are never freed while in use by this thread; the global one
+    // is set once and never null again.
+    unsafe {
+        let own = THREAD_LOCALE;
+        if !own.is_null() {
+            (*own).utf8
+        } else if !GLOBAL_LOCALE.is_null() {
+            match (*GLOBAL_LOCALE).get_name(LC_CTYPE) {
+                Some(name) => !matches!(name.to_bytes(), b"C" | b"POSIX"),
+                None => false,
+            }
+        } else {
+            false
+        }
+    }
+}
+
 fn is_posix_locale_name(name: &str) -> bool {
     matches!(
         name,
@@ -77,19 +99,25 @@ pub unsafe extern "C" fn setlocale(category: c_int, locale: *const c_char) -> *m
     }
 
     let name = unsafe { CStr::from_ptr(locale).to_str().unwrap_or("C") };
-
-    // The multibyte encoding is always UTF-8, so the names of the UTF-8
-    // forms of the POSIX locale name that locale.
-    let locale_file = if is_posix_locale_name(name) {
-        // TODO: name == "" should read from LANG env
-        Ok(LocaleData::posix())
+    // "" names the locale of the environment: LC_ALL, then LC_<category>,
+    // then LANG, and "C" when none of them is set and non-empty.
+    let from_environment = name.is_empty();
+    let resolved = if from_environment {
+        environment_locale_name(category)
     } else {
-        load_locale_file(name)
+        String::from(name)
     };
+    let name = resolved.as_str();
 
-    match locale_file {
+    match locale_for_name(name, from_environment) {
         Ok(loc_ptr) => {
             global.data.copy_category(&loc_ptr, category);
+            if category == LC_ALL {
+                // LC_ALL names every category (LC_CTYPE decides the encoding).
+                for each in 0..LC_ALL {
+                    global.set_name(each, CString::from_str(name).unwrap());
+                }
+            }
             let Some(name) = global.set_name(category, CString::from_str(name).unwrap()) else {
                 return ptr::null_mut();
             };
@@ -127,13 +155,25 @@ pub unsafe extern "C" fn newlocale(mask: c_int, locale: *const c_char, base: loc
     let name = unsafe { CStr::from_ptr(locale) }
         .to_string_lossy()
         .into_owned();
-    let name = name.as_str();
-    let mut new_locale = if is_posix_locale_name(name) {
-        // TODO: name == "" should read from LANG env
-        Ok(LocaleData::posix())
+    let from_environment = name.is_empty();
+    let name = if from_environment {
+        // The environment's name for the categories of the mask: LC_ALL,
+        // then LANG (a single category's variable needs the category, which
+        // a mask of several does not have).
+        environment_locale_name(match mask {
+            LC_COLLATE_MASK => LC_COLLATE,
+            LC_CTYPE_MASK => LC_CTYPE,
+            LC_MESSAGES_MASK => LC_MESSAGES,
+            LC_MONETARY_MASK => LC_MONETARY,
+            LC_NUMERIC_MASK => LC_NUMERIC,
+            LC_TIME_MASK => LC_TIME,
+            _ => LC_ALL,
+        })
     } else {
-        load_locale_file(name)
+        name
     };
+    let name = name.as_str();
+    let mut new_locale = locale_for_name(name, from_environment);
     if base != LC_GLOBAL_LOCALE {
         // borrowing here
         let base = base.cast_const().cast::<LocaleData>();
@@ -149,6 +189,19 @@ pub unsafe extern "C" fn newlocale(mask: c_int, locale: *const c_char, base: loc
             }
             // TODO: other categories?
         }
+    }
+    // The encoding is that of LC_CTYPE: the new name when the mask has it, otherwise that of
+    // the base (the locale C when there is none).
+    if (mask & LC_CTYPE_MASK) == 0
+        && let Ok(new_locale) = new_locale.as_mut()
+    {
+        new_locale.utf8 = if base == LC_GLOBAL_LOCALE {
+            unsafe { GLOBAL_LOCALE.as_ref() }
+                .and_then(|g| g.get_name(LC_CTYPE))
+                .is_some_and(|n| !matches!(n.to_bytes(), b"C" | b"POSIX"))
+        } else {
+            unsafe { base.cast_const().cast::<LocaleData>().as_ref() }.is_some_and(|b| b.utf8)
+        };
     }
     new_locale.or_errno_null_mut().cast()
 }
@@ -168,7 +221,15 @@ pub unsafe extern "C" fn duplocale(loc: locale_t) -> locale_t {
         // TODO: errno?
         loc
     } else if loc == LC_GLOBAL_LOCALE {
-        Box::into_raw(LocaleData::posix()) as locale_t
+        // A copy of the global locale: its data and the encoding of its LC_CTYPE.
+        let copy = unsafe { GLOBAL_LOCALE.as_ref() }.map_or_else(LocaleData::posix, |g| {
+            let mut data = Box::new(g.data.clone());
+            data.utf8 = g
+                .get_name(LC_CTYPE)
+                .is_some_and(|n| !matches!(n.to_bytes(), b"C" | b"POSIX"));
+            data
+        });
+        Box::into_raw(copy) as locale_t
     } else {
         // borrowing here
         let loc = loc.cast_const().cast::<LocaleData>();
@@ -176,7 +237,90 @@ pub unsafe extern "C" fn duplocale(loc: locale_t) -> locale_t {
     }
 }
 
+/// The value of an environment variable when it is set and not empty.
+fn non_empty_env(name: &[u8]) -> Option<String> {
+    let mut key = alloc::vec::Vec::from(name);
+    key.push(0);
+    let value = unsafe { crate::header::stdlib::getenv(key.as_ptr().cast()) };
+    if value.is_null() {
+        return None;
+    }
+    let value = unsafe { CStr::from_ptr(value) }.to_str().ok()?;
+    if value.is_empty() {
+        None
+    } else {
+        Some(String::from(value))
+    }
+}
+
+/// The name that "" stands for in `category`: LC_ALL, then the variable of
+/// the category, then LANG, and "C" when none is set and non-empty.
+fn environment_locale_name(category: c_int) -> String {
+    let own: Option<&[u8]> = match category {
+        LC_COLLATE => Some(b"LC_COLLATE"),
+        LC_CTYPE => Some(b"LC_CTYPE"),
+        LC_MESSAGES => Some(b"LC_MESSAGES"),
+        LC_MONETARY => Some(b"LC_MONETARY"),
+        LC_NUMERIC => Some(b"LC_NUMERIC"),
+        LC_TIME => Some(b"LC_TIME"),
+        _ => None,
+    };
+    non_empty_env(b"LC_ALL")
+        .or_else(|| own.and_then(non_empty_env))
+        .or_else(|| non_empty_env(b"LANG"))
+        // musl: with none of them set, "" names C.UTF-8 (a program that never calls setlocale stays in "C").
+        .unwrap_or_else(|| String::from("C.UTF-8"))
+}
+
+/// Whether the process started in the secure mode (AT_SECURE).
+fn secure_mode() -> bool {
+    let errno = crate::platform::ERRNO.get();
+    let secure = crate::header::sys_auxv::getauxval(crate::header::elf::AT_SECURE as _) != 0;
+    crate::platform::ERRNO.set(errno);
+    secure
+}
+
+/// The data of the locale `name` (not empty). The multibyte encoding is
+/// always UTF-8, so the names of the UTF-8 forms of the POSIX locale name
+/// that locale. Any other name is a file of the locale definitions; one with
+/// no file fails (POSIX: an unsupported name), and so does a locale asked for
+/// by name with `newlocale`. A name that came from the environment (`""`)
+/// of the form `<something>.UTF-8` or `.utf8` with no file takes the data of
+/// C.UTF-8 under its own name: the user's variable names a locale this
+/// system lacks, and the program goes on with the one encoding it has.
+fn locale_for_name(name: &str, from_environment: bool) -> Result<Box<LocaleData>, Errno> {
+    if is_posix_locale_name(name) {
+        let mut data = LocaleData::posix();
+        if !name.is_empty() {
+            data.name = CString::from_str(name).map_err(|_| Errno(errno::EINVAL))?;
+            data.utf8 = !matches!(name, "C" | "POSIX");
+        }
+        return Ok(data);
+    }
+    match load_locale_file(name) {
+        // A name of the environment with no definition file is kept under its own name with
+        // the data of C.UTF-8 (the one encoding is UTF-8), so that a program started with
+        // `LANG=en_US` goes on, as in musl. A name the program gives itself with no data is
+        // ENOENT (newlocale) and NULL (setlocale), as POSIX asks: libc++'s `std::locale(name)`
+        // throws on it. A name with a slash or a dot first is refused.
+        Err(Errno(errno::ENOENT))
+            if from_environment && !name.contains('/') && !name.starts_with('.') =>
+        {
+            let mut data = LocaleData::posix();
+            data.name = CString::from_str(name).map_err(|_| Errno(errno::EINVAL))?;
+            data.utf8 = true;
+            Ok(data)
+        }
+        other => other,
+    }
+}
+
 pub(crate) fn load_locale_file(name: &str) -> Result<Box<LocaleData>, Errno> {
+    // A name with a slash would leave the directory of the definitions: a
+    // set-ID program does not follow it.
+    if name.contains('/') && secure_mode() {
+        return Err(Errno(errno::EINVAL));
+    }
     let mut path = String::from("/usr/share/i18n/locales/");
     path.push_str(name);
 

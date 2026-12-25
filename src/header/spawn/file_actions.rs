@@ -22,11 +22,17 @@ pub enum Action {
 
 struct FileActions(Vec<Action>);
 
+// The object holds 80 bytes, as in musl 1.2.5: 72 and the alignment word.
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::size_of::<posix_spawn_file_actions_t>() == 80);
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::size_of::<FileActions>() <= 72);
+
 /// A spawn file actions object.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct posix_spawn_file_actions_t {
-    __relibc_internal_size: [c_uchar; 24],
+    __relibc_internal_size: [c_uchar; 72],
     __relibc_internal_align: size_t,
 }
 
@@ -265,4 +271,42 @@ pub unsafe extern "C" fn posix_spawn_file_actions_adddup2(
     }
     file_actions.add_action(Action::Dup2(fildes, newfildes));
     0
+}
+
+/// glibc and musl's name of `posix_spawn_file_actions_addchdir`, which Rust's
+/// `std::process::Command::current_dir` links: the path is copied.
+///
+/// # Safety
+/// `file_actions` must be initialised and `path` a null-terminated C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn posix_spawn_file_actions_addchdir_np(
+    file_actions: *mut posix_spawn_file_actions_t,
+    path: *const c_char,
+) -> c_int {
+    let Some(file_actions) = (unsafe { file_actions.as_mut() }) else {
+        return crate::header::errno::EINVAL;
+    };
+    if path.is_null() {
+        return crate::header::errno::EINVAL;
+    }
+    // SAFETY: a null-terminated string, copied.
+    let copy = CString::new(unsafe { core::ffi::CStr::from_ptr(path) }.to_bytes())
+        .expect("a C string has no NUL inside");
+    file_actions.add_action(Action::Chdir(copy));
+    0
+}
+
+/// glibc and musl's name of `posix_spawn_file_actions_addfchdir`.
+///
+/// # Safety
+/// `file_actions` must be initialised.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn posix_spawn_file_actions_addfchdir_np(
+    file_actions: *mut posix_spawn_file_actions_t,
+    fildes: c_int,
+) -> c_int {
+    if file_actions.is_null() {
+        return crate::header::errno::EINVAL;
+    }
+    unsafe { posix_spawn_file_actions_addfchdir(file_actions, fildes) }
 }

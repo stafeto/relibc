@@ -142,6 +142,15 @@ math_libm = []
 no_trace = ["log/release_max_level_debug"]
 # for very verbose activity beyond trace level
 trace_tls = []
+# Deliberate break of stafeto's tests: the gap between the thread pointer and
+# the executable's TLS block stays 16.
+break-tls-gap = []
+# Deliberate break of stafeto's tests: a call on a named semaphore looks it up
+# under the lock of `sem_open` and `sem_close`.
+break-sem-named-lock = []
+# For stafeto's probes: stafeto_probe_sem_locked runs a function under the
+# lock of the named semaphores. No shipped library has it.
+probe-sem-locked = []
 
 [profile.dev]
 panic = "abort"

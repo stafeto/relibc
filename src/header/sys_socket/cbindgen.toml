@@ -9,6 +9,9 @@
 # bits/socklen_t brings in bits/uint32-t.h for uint32_t for socklen_t
 include_guard = "_RELIBC_SYS_SOCKET_H"
 after_includes = """
+struct timespec;
+struct mmsghdr;
+int recvmmsg(int socket, struct mmsghdr *msgvec, unsigned int vlen, unsigned int flags, struct timespec *timeout);
 #include <bits/iovec.h>      // for iovec from sys/uio.h
 #include <bits/safamily-t.h> // for sa_family_t
 #include <bits/socklen-t.h>  // for socklen_t

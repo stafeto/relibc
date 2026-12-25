@@ -26,6 +26,23 @@ pub mod sys;
 #[path = "redox.rs"]
 pub mod sys;
 
+/// Put seals on a file of `memfd_create` (non-POSIX, Linux's value).
+pub const F_ADD_SEALS: c_int = 1033;
+/// Get the seals of a file of `memfd_create` (non-POSIX, Linux's value).
+pub const F_GET_SEALS: c_int = 1034;
+/// No more seals may be added.
+pub const F_SEAL_SEAL: c_int = 0x0001;
+/// The file may not be shortened.
+pub const F_SEAL_SHRINK: c_int = 0x0002;
+/// The file may not be made longer.
+pub const F_SEAL_GROW: c_int = 0x0004;
+/// The contents of the file may not be written.
+pub const F_SEAL_WRITE: c_int = 0x0008;
+/// The contents may not be written through a mapping made after the seal.
+pub const F_SEAL_FUTURE_WRITE: c_int = 0x0010;
+/// The file may not be made executable.
+pub const F_SEAL_EXEC: c_int = 0x0020;
+
 /// Duplicate file descriptor.
 pub const F_DUPFD: c_int = 0;
 /// Get file descriptor flags.
@@ -120,7 +137,7 @@ pub unsafe extern "C" fn fcntl(fildes: c_int, cmd: c_int, mut __valist: ...) -> 
     // c_ulonglong
     let arg = match cmd {
         F_DUPFD | F_SETFD | F_SETFL | F_GETLK | F_SETLK | F_SETLKW | F_OFD_GETLK | F_OFD_SETLK
-        | F_OFD_SETLKW | F_DUPFD_CLOEXEC | F_DUPFD_CLOFORK | F_SETOWN => unsafe {
+        | F_OFD_SETLKW | F_DUPFD_CLOEXEC | F_DUPFD_CLOFORK | F_SETOWN | F_ADD_SEALS => unsafe {
             __valist.next_arg::<c_ulonglong>()
         },
         _ => 0,
@@ -233,4 +250,21 @@ pub unsafe extern "C" fn posix_fadvise(
         return crate::header::errno::EBADF;
     }
     0
+}
+
+/// Non-POSIX (Linux), see <https://www.man7.org/linux/man-pages/man2/fallocate.2.html>. Mode 0
+/// is `posix_fallocate`; the other modes fail with `EOPNOTSUPP`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fallocate(fd: c_int, mode: c_int, offset: off_t, len: off_t) -> c_int {
+    if mode != 0 {
+        crate::platform::ERRNO.set(crate::header::errno::EOPNOTSUPP);
+        return -1;
+    }
+    match unsafe { posix_fallocate(fd, offset, len) } {
+        0 => 0,
+        error => {
+            crate::platform::ERRNO.set(error);
+            -1
+        }
+    }
 }

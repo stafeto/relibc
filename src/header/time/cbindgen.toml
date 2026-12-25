@@ -22,6 +22,7 @@ style = "Tag"
 no_includes = true
 cpp_compat = true
 after_includes = """
+#define CLOCKS_PER_SEC 1000000L // a long, as in musl 1.2.5
 #include <bits/null.h>      // for NULL from stddef.h
 #include <bits/size-t.h>    // for size_t from sys/types.h
 #include <bits/clock-t.h>   // for clock_t from sys/types.h

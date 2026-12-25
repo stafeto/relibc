@@ -42,14 +42,18 @@ pub const EPOLLMSG: c_uint = 0x400;
 pub const EPOLLRDHUP: c_uint = 0x2000;
 /// Sets an exclusive wakeup mode for the epoll file descriptor that is being
 /// attached to the target file descriptor, `fd`.
+/// cbindgen:ignore
 pub const EPOLLEXCLUSIVE: c_uint = 1 << 28;
 /// If `EPOLLONESHOT` and `EPOLLET` are clear and the process has the
 /// `CAP_BLOCK_SUSPEND` capability, ensure that the system does not enter
 /// "suspend" or "hibernate" while this event is pending or being processed.
+/// cbindgen:ignore
 pub const EPOLLWAKEUP: c_uint = 1 << 29;
 /// Requests one-shot notification for the associated file descriptor.
+/// cbindgen:ignore
 pub const EPOLLONESHOT: c_uint = 1 << 30;
 /// Requests edge-triggered notification for the associated file descriptor.
+/// cbindgen:ignore
 pub const EPOLLET: c_uint = 1 << 31;
 
 /// Add an entry to the interest list of the epoll file descriptor, `epfd`.

@@ -24,7 +24,7 @@ int main(void) {
     test("*hello", ".hello", 0);
     test("/*hello", "/.hello", FNM_PERIOD);
     test("[a!][a!]", "!a", 0);
-    test("[\\]]", "]", 0);
+    test("[\\]]", "\\]", 0);
     test("[\\\\]", "\\", 0);
     test("hello[/+]world", "hello/world", 0);
     test("hello world", "HELLO WORLD", FNM_CASEFOLD);

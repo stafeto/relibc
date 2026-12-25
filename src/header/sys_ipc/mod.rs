@@ -5,7 +5,7 @@ use crate::{
     out::Out,
     platform::{
         Pal, Sys,
-        types::{c_char, c_int, c_ushort, gid_t, key_t, mode_t, uid_t},
+        types::{c_char, c_int, c_long, gid_t, key_t, mode_t, uid_t},
     },
 };
 
@@ -45,8 +45,14 @@ pub struct ipc_perm {
     pub cgid: gid_t,
     /// Read/write permission.
     pub mode: mode_t,
-    pub __seq: c_ushort,
+    pub __seq: c_int,
+    // The layout of musl 1.2.5 for aarch64 (series 0.10): 48 bytes.
+    pub __pad1: c_long,
+    pub __pad2: c_long,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::size_of::<ipc_perm>() == 48);
 
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/ftok.html>.
 ///

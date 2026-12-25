@@ -100,8 +100,8 @@ pub struct addrinfo {
     ai_socktype: c_int,        /* SOCK_xxx */
     ai_protocol: c_int,        /* 0 or IPPROTO_xxx for IPv4 and IPv6 */
     ai_addrlen: socklen_t,     /* length of ai_addr */
+    ai_addr: *mut sockaddr,    /* binary address (musl 1.2.5 order: the address first) */
     ai_canonname: *mut c_char, /* canonical name for hostname */
-    ai_addr: *mut sockaddr,    /* binary address */
     ai_next: *mut addrinfo,    /* next structure in linked list */
 }
 struct WrappedAddrInfo {
@@ -207,7 +207,7 @@ pub const EAI_MEMORY: c_int = -10;
 pub const EAI_SYSTEM: c_int = -11;
 pub const EAI_OVERFLOW: c_int = -12;
 
-pub const NI_MAXHOST: c_int = 1025;
+pub const NI_MAXHOST: c_int = 255;
 pub const NI_MAXSERV: c_int = 32;
 
 pub const NI_NUMERICHOST: c_int = 0x0001;
@@ -233,9 +233,9 @@ static mut NET_STAYOPEN: c_int = 0;
 pub static H_ERRNO: Cell<c_int> = Cell::new(0);
 const H_UNSET: c_int = 0;
 pub const HOST_NOT_FOUND: c_int = 1;
-pub const NO_DATA: c_int = 2;
+pub const NO_DATA: c_int = 4;
 pub const NO_RECOVERY: c_int = 3;
-pub const TRY_AGAIN: c_int = 4;
+pub const TRY_AGAIN: c_int = 2;
 
 // Expected length of addresses
 const SOCKLEN_AF_INET4: socklen_t = 4;
@@ -1444,4 +1444,100 @@ pub extern "C" fn herror(prefix: *const c_char) {
             .unwrap(),
         _ => writer.write_fmt(format_args!("{error}\n")).unwrap(),
     }
+}
+
+/// Non-POSIX (GNU and musl). The addresses of `name` (IPv4 only), laid in the caller's `buf`:
+/// the pointers, the addresses, the name. `ERANGE` when `buflen` is too small.
+///
+/// # Safety
+/// The pointers are valid, `buf` holds `buflen` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gethostbyname2_r(
+    name: *const c_char,
+    af: c_int,
+    ret: *mut hostent,
+    buf: *mut c_char,
+    buflen: crate::platform::types::size_t,
+    result: *mut *mut hostent,
+    h_errnop: *mut c_int,
+) -> c_int {
+    unsafe { *result = ptr::null_mut() };
+    let fail = |code: c_int| {
+        if !h_errnop.is_null() {
+            unsafe { *h_errnop = code };
+        }
+    };
+    if af != AF_INET {
+        fail(NO_RECOVERY);
+        return crate::header::errno::EAFNOSUPPORT;
+    }
+    let Some(name_cstr) = (unsafe { CStr::from_nullable_ptr(name) }) else {
+        fail(NO_RECOVERY);
+        return crate::header::errno::EINVAL;
+    };
+    let Ok(name_str) = str::from_utf8(name_cstr.to_bytes()) else {
+        fail(HOST_NOT_FOUND);
+        return crate::header::errno::ENOENT;
+    };
+    let hosts = match lookup_host(name_str) {
+        Ok(hosts) if !hosts.is_empty() => hosts,
+        Ok(_) => {
+            fail(HOST_NOT_FOUND);
+            return crate::header::errno::ENOENT;
+        }
+        Err(_) => {
+            fail(TRY_AGAIN);
+            return crate::header::errno::EAGAIN;
+        }
+    };
+    let text = name_cstr.to_bytes_with_nul();
+    // Room: the pointers (the list and the alias list's end), the addresses, the name.
+    let start = buf.align_offset(mem::align_of::<*mut c_char>());
+    let pointers = (hosts.len() + 2) * mem::size_of::<*mut c_char>();
+    let need = start
+        .saturating_add(pointers)
+        .saturating_add(hosts.len() * 4)
+        .saturating_add(text.len());
+    if need > buflen {
+        fail(-1);
+        return crate::header::errno::ERANGE;
+    }
+    unsafe {
+        let base = buf.add(start);
+        let list = base.cast::<*mut c_char>();
+        let aliases = list.add(hosts.len() + 1);
+        let addresses = base.add(pointers);
+        let name_at = addresses.add(hosts.len() * 4);
+        for (i, host) in hosts.iter().enumerate() {
+            let at = addresses.add(i * 4);
+            ptr::copy_nonoverlapping(ptr::from_ref(&host.s_addr).cast::<c_char>(), at, 4);
+            *list.add(i) = at;
+        }
+        *list.add(hosts.len()) = ptr::null_mut();
+        *aliases = ptr::null_mut();
+        ptr::copy_nonoverlapping(text.as_ptr().cast::<c_char>(), name_at, text.len());
+        (*ret).h_name = name_at;
+        (*ret).h_aliases = aliases;
+        (*ret).h_addrtype = AF_INET;
+        (*ret).h_length = 4;
+        (*ret).h_addr_list = list;
+        *result = ret;
+    }
+    0
+}
+
+/// Non-POSIX (GNU and musl): `gethostbyname2_r` for `AF_INET`.
+///
+/// # Safety
+/// As `gethostbyname2_r`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gethostbyname_r(
+    name: *const c_char,
+    ret: *mut hostent,
+    buf: *mut c_char,
+    buflen: crate::platform::types::size_t,
+    result: *mut *mut hostent,
+    h_errnop: *mut c_int,
+) -> c_int {
+    unsafe { gethostbyname2_r(name, AF_INET, ret, buf, buflen, result, h_errnop) }
 }

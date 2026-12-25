@@ -18,7 +18,7 @@ use core::{
 };
 
 use crate::{
-    c_str::{CStr, Thin},
+    c_str::CStr,
     c_vec::CVec,
     casting::{ByteLiteral, CCharPtrToU8Ptr},
     error::{ResultExt, ResultExtPtrMut},
@@ -38,7 +38,6 @@ use crate::{
         types::{c_char, c_int, c_long, c_uint, c_ulonglong, c_void, off_t, size_t},
     },
 };
-use reader::Reader;
 
 pub use self::constants::*;
 pub use crate::header::bits_fcntl::{SEEK_CUR, SEEK_END, SEEK_SET};
@@ -55,7 +54,6 @@ mod helpers;
 pub(crate) mod memfile;
 pub mod memstream;
 pub mod printf;
-pub mod reader;
 pub mod scanf;
 static mut TMPNAM_BUF: [c_char; L_tmpnam as usize + 1] = [0; L_tmpnam as usize + 1];
 
@@ -398,11 +396,8 @@ impl FILE {
     /// thread of the child.
     #[cfg(stafeto)]
     pub(crate) fn reset_lock_after_fork(&mut self) {
-        use crate::header::pthread::{PTHREAD_MUTEX_RECURSIVE, RlctMutexAttr};
-        const MUTEX_ATTR: RlctMutexAttr = RlctMutexAttr {
-            ty: PTHREAD_MUTEX_RECURSIVE,
-            ..RlctMutexAttr::default_const()
-        };
+        use crate::header::pthread::RlctMutexAttr;
+        const MUTEX_ATTR: RlctMutexAttr = RlctMutexAttr::recursive();
         if let Ok(lock) = RlctMutex::new(&MUTEX_ATTR) {
             self.lock = lock;
         }
@@ -692,7 +687,12 @@ pub unsafe extern "C" fn fgetpos(stream: *mut FILE, pos: *mut fpos_t) -> c_int {
     if off < 0 {
         return -1;
     }
-    unsafe { *pos = off };
+    unsafe {
+        *pos = fpos_t {
+            __pos: off,
+            __reserved: 0,
+        }
+    };
     0
 }
 
@@ -840,11 +840,12 @@ pub unsafe extern "C" fn fopen(filename: *const c_char, mode: *const c_char) -> 
 /// Ensure the file is unlocked before calling this function, as it will attempt to lock the file
 /// itself.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn __fpurge(stream: *mut FILE) {
+pub unsafe extern "C" fn __fpurge(stream: *mut FILE) -> c_int {
     if !stream.is_null() {
         let mut stream = unsafe { (*stream).lock() };
         stream.purge();
     }
+    0
 }
 
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/fputc.html>.
@@ -1040,7 +1041,7 @@ pub unsafe fn fseek_locked(stream: &mut FILE, mut off: off_t, whence: c_int) -> 
 /// Seek to a position `pos` in the file from the beginning of the file
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fsetpos(stream: *mut FILE, pos: *const fpos_t) -> c_int {
-    unsafe { fseeko(stream, *pos, SEEK_SET) }
+    unsafe { fseeko(stream, (*pos).__pos, SEEK_SET) }
 }
 
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/ftell.html>.
@@ -1815,6 +1816,10 @@ pub unsafe extern "C" fn vsnprintf(
     format: *const c_char,
     ap: va_list,
 ) -> c_int {
+    // An empty result still ends the buffer.
+    if n > 0 {
+        unsafe { *s = 0 };
+    }
     unsafe {
         printf::printf(
             &mut platform::StringWriter(s, n),
@@ -1832,6 +1837,10 @@ pub unsafe extern "C" fn snprintf(
     format: *const c_char,
     __valist: ...
 ) -> c_int {
+    // An empty result still ends the buffer.
+    if n > 0 {
+        unsafe { *s = 0 };
+    }
     unsafe {
         printf::printf(
             &mut platform::StringWriter(s, n),
@@ -1865,6 +1874,15 @@ pub unsafe extern "C" fn sprintf(s: *mut c_char, format: *const c_char, __valist
     }
 }
 
+/// The characters of a narrow format.
+fn format_chars(format: *const c_char) -> Vec<u32> {
+    unsafe { CStr::from_ptr(format) }
+        .to_bytes()
+        .iter()
+        .map(|&b| u32::from(b))
+        .collect()
+}
+
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/vfscanf.html>.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vfscanf(file: *mut FILE, format: *const c_char, ap: va_list) -> c_int {
@@ -1874,11 +1892,8 @@ pub unsafe extern "C" fn vfscanf(file: *mut FILE, format: *const c_char, ap: va_
     }
 
     let f: &mut FILE = &mut file;
-    let reader: Reader<Thin> = f.into();
-    unsafe {
-        let format = CStr::from_ptr(format);
-        scanf::scanf(reader, format.into(), ap)
-    }
+    let format = format_chars(format);
+    unsafe { scanf::scan(&mut scanf::ByteStream(f), &format, false, ap) }
 }
 
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/fscanf.html>.
@@ -1902,21 +1917,15 @@ pub unsafe extern "C" fn scanf(format: *const c_char, __valist: ...) -> c_int {
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/vfscanf.html>.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vsscanf(s: *const c_char, format: *const c_char, ap: va_list) -> c_int {
-    unsafe {
-        let format = CStr::from_ptr(format);
-        let s = CStr::from_ptr(s);
-        scanf::scanf(s.into(), format.into(), ap)
-    }
+    let input = unsafe { CStr::from_ptr(s) }.to_bytes();
+    let format = format_chars(format);
+    unsafe { scanf::scan(&mut scanf::Bytes::new(input), &format, false, ap) }
 }
 
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/fscanf.html>.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sscanf(s: *const c_char, format: *const c_char, __valist: ...) -> c_int {
-    unsafe {
-        let format = CStr::from_ptr(format);
-        let s = CStr::from_ptr(s);
-        scanf::scanf(s.into(), format.into(), __valist)
-    }
+    unsafe { vsscanf(s, format, __valist) }
 }
 
 pub unsafe fn flush_io_streams() {
@@ -2017,3 +2026,8 @@ fn untrack(stream: *mut FILE) {
     }
 }
 
+/// Non-POSIX (BSD), see <https://www.man7.org/linux/man-pages/man3/setbuffer.3.html>.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn setbuffer(stream: *mut FILE, buf: *mut c_char, size: size_t) {
+    unsafe { setvbuf(stream, buf, if buf.is_null() { _IONBF } else { _IOFBF }, size) };
+}

@@ -74,6 +74,8 @@ pub(crate) const fn posix_lconv() -> lconv {
 #[repr(C)]
 pub(crate) struct LocaleData {
     pub name: CString,
+    /// The encoding of LC_CTYPE is UTF-8 (every locale but C and POSIX, as in musl).
+    pub utf8: bool,
     pub lconv: lconv,
     // Owned memory buffers
     pub decimal_point: CString,
@@ -92,6 +94,7 @@ unsafe impl Sync for LocaleData {}
 impl LocaleData {
     pub fn new(name: CString, defs: PosixLocaleDef) -> Box<Self> {
         let mut data = Box::new(LocaleData {
+            utf8: !matches!(name.to_bytes(), b"C" | b"POSIX"),
             name,
             decimal_point: Self::to_cstring(defs.decimal_point),
             thousands_sep: Self::to_cstring(defs.thousands_sep),
@@ -200,6 +203,7 @@ impl Clone for LocaleData {
     fn clone(&self) -> Self {
         let mut data = Self {
             name: self.name.clone(),
+            utf8: self.utf8,
             lconv: self.lconv.clone(),
             decimal_point: self.decimal_point.clone(),
             thousands_sep: self.thousands_sep.clone(),

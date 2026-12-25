@@ -4,7 +4,7 @@ use core::{
     mem,
     ops::{Deref, DerefMut},
     ptr, slice,
-    sync::atomic::AtomicBool,
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use generic_rt::GenericTcb;
 
@@ -17,6 +17,39 @@ use crate::{
 };
 
 use super::linker::DlError;
+
+/// The bytes between the thread pointer and the start of the executable's TLS
+/// block on AArch64: 16, or the block's alignment when that is larger (the
+/// offset lld writes into local-exec code). Written once before the first
+/// `activate`.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+static TLS_GAP: AtomicUsize = AtomicUsize::new(16);
+
+/// Sets the gap for an executable whose TLS block has alignment `align`.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(super) fn set_tls_gap(align: usize) {
+    // The gap stays 16 under the deliberate break.
+    if !cfg!(feature = "break-tls-gap") {
+        TLS_GAP.store(align.max(16), Ordering::Relaxed);
+    }
+}
+
+/// The TLS region begins at the thread pointer: the offsets of its blocks are
+/// offsets from the thread pointer, and the pointer to the TCB lies in the
+/// region's first 16 bytes (a stafeto program with two templates).
+#[cfg(all(target_os = "linux", target_arch = "aarch64", stafeto))]
+pub(super) fn set_tls_region_at_tp() {
+    TLS_GAP.store(0, Ordering::Relaxed);
+}
+
+/// Where the block of master `index` of `count` starts in the TLS region
+/// (AArch64). The p_vaddr of a sole first master is ignored (experimentally
+/// determined). With two static templates on stafeto the region starts at the
+/// thread pointer and each `offset` counts from there.
+fn aarch64_start(index: usize, count: usize, master: &Master) -> usize {
+    let single = !cfg!(stafeto) || count == 1;
+    if index == 0 && single { 0 } else { master.offset }
+}
 
 #[repr(C)]
 #[derive(Debug, Clone)]
@@ -201,8 +234,7 @@ impl Tcb {
                     // x86{_64} TLS layout is backwards
                     self.tls_len - master.offset..self.tls_len - master.offset + master.image_size
                 } else if cfg!(target_arch = "aarch64") {
-                    // AArch64 p_vaddr is ignored for first master, this is experimentally determined
-                    let start = if master_idx == 0 { 0 } else { master.offset };
+                    let start = aarch64_start(master_idx, masters.len(), master);
                     start..start + master.image_size
                 } else {
                     master.offset..master.offset + master.image_size
@@ -273,8 +305,7 @@ impl Tcb {
                         // x86{_64} TLS layout is backwards
                         self.tls_len - master.offset
                     } else if cfg!(target_arch = "aarch64") {
-                        // AArch64 p_vaddr is ignored for first master
-                        if i == 0 { 0 } else { master.offset }
+                        aarch64_start(i, masters.len(), master)
                     } else {
                         master.offset
                     };
@@ -392,7 +423,7 @@ impl Tcb {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     unsafe fn os_arch_activate(_os: &OsSpecific, tls_end: usize, tls_len: usize) {
         // Uses ABI page
-        let abi_ptr = tls_end - tls_len - 16;
+        let abi_ptr = tls_end - tls_len - TLS_GAP.load(Ordering::Relaxed);
         unsafe {
             core::ptr::write(abi_ptr as *mut usize, tls_end);
             core::arch::asm!(

@@ -16,6 +16,16 @@
 # bits/arpainet.h brings in inttypes.h
 sys_includes = ["sys/socket.h"]
 after_includes = """
+// in_addr_t constants, as in musl 1.2.5
+#define INADDR_ANY ((in_addr_t)0x00000000)
+#define INADDR_BROADCAST ((in_addr_t)0xffffffff)
+#define INADDR_NONE ((in_addr_t)0xffffffff)
+#define INADDR_LOOPBACK ((in_addr_t)0x7f000001)
+#define INADDR_UNSPEC_GROUP ((in_addr_t)0xe0000000)
+#define INADDR_ALLHOSTS_GROUP ((in_addr_t)0xe0000001)
+#define INADDR_ALLRTRS_GROUP ((in_addr_t)0xe0000002)
+#define INADDR_MAX_LOCAL_GROUP ((in_addr_t)0xe00000ff)
+#define __relibc_aligned(n) __attribute__((aligned(n)))
 #include <bits/arpainet.h> // for htonl, htons, ntohl, ntohs
 """
 include_guard = "_RELIBC_NETINET_IN_H"
@@ -25,8 +35,8 @@ trailer = """
 
 extern const struct in6_addr in6addr_any;
 extern const struct in6_addr in6addr_loopback;
-#define IN6ADDR_ANY_INIT { { { 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0 } } }
-#define IN6ADDR_LOOPBACK_INIT { { { 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1 } } }
+#define IN6ADDR_ANY_INIT { { 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0 } }
+#define IN6ADDR_LOOPBACK_INIT { { 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1 } }
 
 // from musl {
 #define IN6_IS_ADDR_UNSPECIFIED(a) \
@@ -116,6 +126,10 @@ include = [
 
 [export.rename]
 "sockaddr_storage" = "struct sockaddr_storage"
+
+# in6_addr is aligned to 4 as in musl 1.2.5 (a union with uint32_t).
+[layout]
+aligned_n = "__relibc_aligned"
 
 [enum]
 prefix_with_name = true

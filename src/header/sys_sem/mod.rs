@@ -12,7 +12,7 @@ use crate::{
     },
     platform::{
         self, ipc,
-        types::{c_int, c_short, c_ulong, c_ushort, c_void, key_t, size_t, time_t},
+        types::{c_int, c_long, c_short, c_ushort, c_void, key_t, size_t, time_t},
     },
 };
 
@@ -39,8 +39,15 @@ pub struct semid_ds {
     pub sem_perm: ipc_perm,
     pub sem_otime: time_t,
     pub sem_ctime: time_t,
-    pub sem_nsems: c_ulong,
+    // The layout of musl 1.2.5 for aarch64 (series 0.10): 88 bytes.
+    pub sem_nsems: c_ushort,
+    pub __sem_nsems_pad: [core::ffi::c_uchar; 6],
+    pub __unused3: c_long,
+    pub __unused4: c_long,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::size_of::<semid_ds>() == 88);
 
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/basedefs/sys_sem.h.html>.
 #[repr(C)]
@@ -164,7 +171,7 @@ pub unsafe extern "C" fn semctl(
                     ds.sem_perm.__seq = r.words[6] as _;
                     ds.sem_otime = r.words[7] as time_t;
                     ds.sem_ctime = r.words[8] as time_t;
-                    ds.sem_nsems = r.words[9] as c_ulong;
+                    ds.sem_nsems = r.words[9] as c_ushort;
                     0
                 }
                 Err(errno) => fail(errno),

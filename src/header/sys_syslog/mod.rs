@@ -14,7 +14,7 @@ pub mod sys;
 
 pub mod logger;
 
-use core::ffi::VaList;
+use core::ffi::VaList as va_list;
 
 use crate::{
     c_str::CStr,
@@ -116,7 +116,7 @@ pub unsafe extern "C" fn openlog(ident: *const c_char, opt: c_int, facility: c_i
 ///
 /// Non-POSIX, 4.3BSD-Reno.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn vsyslog(priority: c_int, message: *const c_char, ap: VaList) {
+pub unsafe extern "C" fn vsyslog(priority: c_int, message: *const c_char, ap: va_list) {
     let Some(message) = (unsafe { CStr::from_nullable_ptr(message) }) else {
         return;
     };

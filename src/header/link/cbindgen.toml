@@ -3,6 +3,15 @@ after_includes = """
 #include <elf.h>
 #include <stddef.h>
 """
+trailer = """
+#ifndef ElfW
+#ifdef __LP64__
+#define ElfW(type) Elf64_##type
+#else
+#define ElfW(type) Elf32_##type
+#endif
+#endif
+"""
 include_guard = "_RELIBC_LINK_H"
 language = "C"
 style = "Tag"

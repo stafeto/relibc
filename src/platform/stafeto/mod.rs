@@ -24,6 +24,7 @@ use crate::{
         sys_stat::{S_IFIFO, stat},
         sys_statvfs::statvfs,
         sys_time::timezone,
+        sys_timex::timex,
         sys_uio::iovec,
         sys_utsname::utsname,
         time::{itimerspec, timespec},
@@ -41,12 +42,19 @@ unsafe extern "C" {
     /// The layer's writev of a stream socket as one send; `isize::MIN`
     /// when `fd` is no such socket.
     fn stafeto_writev_socket(fd: c_int, iov: *const iovec, iovcnt: c_int) -> isize;
+    /// The layer's writev of a file of the data volume as one call, atomic
+    /// against the other calls on the file; `isize::MIN` when `fd` is no such
+    /// file (or the vector has more than 64 parts).
+    fn stafeto_writev_data(fd: c_int, iov: *const iovec, iovcnt: c_int) -> isize;
+    /// The same for readv.
+    fn stafeto_readv_data(fd: c_int, iov: *const iovec, iovcnt: c_int) -> isize;
     fn stafeto_read(fd: c_int, buf: *mut u8, len: usize) -> isize;
     fn stafeto_openat(dirfd: c_int, path: *const c_char, flags: c_int, mode: mode_t) -> c_int;
     fn stafeto_close(fd: c_int) -> c_int;
     fn stafeto_ftruncate(fd: c_int, length: off_t) -> c_int;
     fn stafeto_fsync(fd: c_int) -> c_int;
     fn stafeto_fdatasync(fd: c_int) -> c_int;
+    fn stafeto_flock(fd: c_int, operation: c_int) -> c_int;
     fn stafeto_sync() -> c_int;
     fn stafeto_grantpt(fd: c_int) -> c_int;
     fn stafeto_lseek(fd: c_int, offset: off_t, whence: c_int) -> off_t;
@@ -82,6 +90,7 @@ unsafe extern "C" {
         offset: i64,
     ) -> isize;
     fn stafeto_munmap(addr: *mut c_void, len: usize) -> c_int;
+    fn stafeto_mremap(addr: *mut c_void, len: usize, new_len: usize, flags: c_int) -> isize;
     fn stafeto_mprotect(addr: *mut c_void, len: usize, prot: c_int) -> c_int;
     fn stafeto_msync(addr: *mut c_void, len: usize, flags: c_int) -> c_int;
     fn stafeto_map_check(addr: *const c_void, len: usize) -> c_int;
@@ -110,6 +119,13 @@ unsafe extern "C" {
     /// shim, then its four arguments) with the thread block `block`, in the
     /// TCB relibc made for it; returns its number (> 0).
     fn stafeto_thread_create(stack: *mut usize, block: *mut c_void) -> c_int;
+    /// Runs the thread `stafeto_thread_create` made stopped; a refusal has
+    /// rolled the thread back already.
+    fn stafeto_thread_start(id: c_int) -> c_int;
+    /// Enters and ends a critical section at the process's ceiling: relibc's
+    /// table of threads is taken inside one.
+    fn stafeto_section_enter();
+    fn stafeto_section_leave();
     /// The calling thread's number.
     fn stafeto_thread_id() -> c_int;
     /// Ends the calling thread; the layer takes its stack back once the
@@ -214,6 +230,10 @@ unsafe extern "C" {
     /// The stack of a new thread: `size` bytes with `guard` bytes of hole
     /// below them. Its lowest address, or a negated errno.
     fn stafeto_stack_map(size: usize, guard: usize) -> isize;
+    /// The main thread's stack: its lowest address and its size in bytes
+    /// into the two words at `out`; 0, or a negated errno (ENOENT when the
+    /// layer's map holds no stack the loader made).
+    fn stafeto_main_stack(out: *mut usize) -> c_int;
     fn stafeto_ioctl(fd: c_int, request: c_ulong, arg: *mut c_void) -> c_int;
     fn stafeto_tcgetattr(fd: c_int, out: *mut c_void) -> c_int;
     /// The name of the terminal `fd` is, NUL-terminated, into `len` bytes at
@@ -221,6 +241,8 @@ unsafe extern "C" {
     fn stafeto_ttyname(fd: c_int, buf: *mut u8, len: usize) -> isize;
     fn stafeto_chdir(path: *const c_char) -> c_int;
     fn stafeto_clock_settime(clock: clockid_t, time: *const timespec) -> c_int;
+    /// TIME_OK or TIME_ERROR, or a negated errno.
+    fn stafeto_clock_adjtime(clock: clockid_t, tx: *mut timex) -> c_int;
     fn stafeto_dup(fd: c_int) -> c_int;
     fn stafeto_dup2(fd: c_int, target: c_int) -> c_int;
     /// dup3 with O_CLOEXEC and O_CLOFORK in `flags`.
@@ -393,6 +415,19 @@ struct SpawnAction {
     path: *const c_char,
 }
 
+/// POSIX: EINVAL when the sum of the lengths of the parts is above SSIZE_MAX,
+/// before any byte moves.
+fn check_total(parts: &[iovec]) -> Result<()> {
+    let mut sum = 0usize;
+    for part in parts {
+        sum = sum
+            .checked_add(part.iov_len)
+            .filter(|sum| *sum <= isize::MAX as usize)
+            .ok_or(Errno(crate::header::errno::EINVAL))?;
+    }
+    Ok(())
+}
+
 /// The parts of a readv or writev before the first that has bytes and no
 /// buffer: the bytes of the parts before it move, and the call gives
 /// their count; EFAULT when the first part is such.
@@ -438,7 +473,7 @@ pub(crate) unsafe fn dlsym_global(
 const STAFETO_READ_MAX: usize = 1016;
 
 /// The version of the interface of the `stafeto_*` functions.
-const PLATFORM_INTERFACE: u64 = 24;
+const PLATFORM_INTERFACE: u64 = 26;
 
 /// The ABI word relibc and the layer must agree on: the size of the
 /// thread block in bits 0 to 15, its offset in the TCB in bits 16 to 31,
@@ -491,13 +526,23 @@ extern "C" fn fork_prepare() {
     crate::header::stdio::fork_prepare();
     crate::header::pthread::tls::fork_lock();
     crate::header::time::fork_lock();
-    crate::pthread::fork_lock();
+    // The list of the functions of exit comes before the allocator: its
+    // registrations allocate under its lock.
+    crate::cxa::fork_lock();
     crate::platform::fork_lock_allocator();
+    // The table of threads comes last: its lock is held in a section, which
+    // the stop of the other threads (another thread's exec) waits for, and
+    // the stop parks the holder of a lock that stands outside one. A thread
+    // in a section waits for no such lock: the list and the allocator are
+    // taken before the section, and nothing under the table takes them. No
+    // holder of a section takes one of the locks above either.
+    crate::pthread::fork_lock();
 }
 
 /// fork's parent handler: the locks of `fork_prepare` go, last first.
 extern "C" fn fork_parent() {
     crate::platform::fork_unlock_allocator();
+    crate::cxa::fork_unlock();
     crate::pthread::fork_unlock_parent();
     crate::header::time::fork_unlock();
     crate::header::pthread::tls::fork_unlock();
@@ -507,15 +552,14 @@ extern "C" fn fork_parent() {
 }
 
 /// fork's child handler: the locks of `fork_prepare` go, the table of
-/// threads keeps the child's one, and the spin lock of the functions of
-/// exit and the standard streams' locks are free (the threads that may
+/// threads keeps the child's one, and the standard streams' locks are free (the threads that may
 /// have held them are the parent's).
 extern "C" fn fork_child() {
     crate::platform::fork_unlock_allocator();
+    crate::cxa::fork_unlock();
     crate::pthread::fork_unlock_child();
     crate::header::time::fork_unlock();
     crate::header::pthread::tls::fork_unlock();
-    crate::cxa::fork_reset();
     use crate::header::stdio;
     for stream in unsafe { [stdio::stdin, stdio::stdout, stdio::stderr] } {
         if let Some(stream) = unsafe { stream.as_mut() } {
@@ -545,6 +589,90 @@ fn ret(value: isize) -> Result<isize> {
     }
 }
 
+unsafe extern "C" {
+    fn stafeto_eventfd(initval: c_uint, flags: c_int) -> c_int;
+}
+
+/// eventfd(2) over the layer: the descriptor, or the errno the layer gave.
+pub(crate) fn eventfd(initval: c_uint, flags: c_int) -> Result<c_int> {
+    // SAFETY: the call takes no pointers.
+    ret(unsafe { stafeto_eventfd(initval, flags) } as isize).map(|fd| fd as c_int)
+}
+
+unsafe extern "C" {
+    fn stafeto_timerfd_create(clock: c_int, flags: c_int) -> c_int;
+    fn stafeto_timerfd_settime(
+        fd: c_int,
+        flags: c_int,
+        new: *const itimerspec,
+        old: *mut itimerspec,
+    ) -> c_int;
+    fn stafeto_timerfd_gettime(fd: c_int, out: *mut itimerspec) -> c_int;
+}
+
+/// clock_adjtime(2) over the layer: the state of the clock, or the errno the layer gave.
+///
+/// # Safety
+/// `tx` is null or writable.
+pub(crate) unsafe fn clock_adjtime(clock: clockid_t, tx: *mut timex) -> Result<c_int> {
+    // SAFETY: the caller's promise.
+    ret(unsafe { stafeto_clock_adjtime(clock, tx) } as isize).map(|state| state as c_int)
+}
+
+/// timerfd_create(2) over the layer: the descriptor, or the errno the layer gave.
+pub(crate) fn timerfd_create(clock: clockid_t, flags: c_int) -> Result<c_int> {
+    // SAFETY: the call takes no pointers.
+    ret(unsafe { stafeto_timerfd_create(clock as c_int, flags) } as isize).map(|fd| fd as c_int)
+}
+
+/// timerfd_settime(2) over the layer.
+///
+/// # Safety
+/// `new` is readable and `old` is null or writable.
+pub(crate) unsafe fn timerfd_settime(
+    fd: c_int,
+    flags: c_int,
+    new: *const itimerspec,
+    old: *mut itimerspec,
+) -> Result<()> {
+    // SAFETY: the caller's promise.
+    ret(unsafe { stafeto_timerfd_settime(fd, flags, new, old) } as isize).map(|_| ())
+}
+
+/// timerfd_gettime(2) over the layer.
+///
+/// # Safety
+/// `out` is writable.
+pub(crate) unsafe fn timerfd_gettime(fd: c_int, out: *mut itimerspec) -> Result<()> {
+    // SAFETY: the caller's promise.
+    ret(unsafe { stafeto_timerfd_gettime(fd, out) } as isize).map(|_| ())
+}
+
+unsafe extern "C" {
+    fn stafeto_signalfd(fd: c_int, mask: *const sigset_t, flags: c_int) -> c_int;
+}
+
+/// signalfd(2) over the layer: the descriptor, or the errno the layer gave.
+///
+/// # Safety
+/// `mask` is readable.
+pub(crate) unsafe fn signalfd(fd: c_int, mask: *const sigset_t, flags: c_int) -> Result<c_int> {
+    // SAFETY: the caller's promise.
+    ret(unsafe { stafeto_signalfd(fd, mask, flags) } as isize).map(|fd| fd as c_int)
+}
+
+unsafe extern "C" {
+    fn stafeto_memfd_create(name: *const c_char, flags: c_int) -> c_int;
+}
+
+/// memfd_create(2) over the layer: the descriptor, or the errno the layer gave.
+///
+/// # Safety
+/// `name` is null or a terminated string.
+pub(crate) unsafe fn memfd_create(name: *const c_char, flags: c_int) -> Result<c_int> {
+    ret(unsafe { stafeto_memfd_create(name, flags) } as isize).map(|fd| fd as c_int)
+}
+
 mod epoll;
 mod ptrace;
 mod signal;
@@ -562,6 +690,24 @@ pub(crate) fn thread_started() {
     }
 }
 
+/// A critical section at the process's ceiling, held while it lives: the
+/// holder of relibc's table of threads is not delayed by threads of a level
+/// below its waiters' (priority inversion on a lock that cannot inherit).
+pub(crate) struct Section;
+
+impl Section {
+    pub(crate) fn enter() -> Self {
+        unsafe { stafeto_section_enter() };
+        Section
+    }
+}
+
+impl Drop for Section {
+    fn drop(&mut self) {
+        unsafe { stafeto_section_leave() };
+    }
+}
+
 /// The calling thread leaves (`exit_current_thread`, before relibc gives
 /// its TCB away): no signal handler and no cancellation from here on.
 pub(crate) fn thread_leaving() {
@@ -573,6 +719,14 @@ pub(crate) fn thread_leaving() {
 /// guard costs no quota. The lowest address of the stack.
 pub(crate) fn stack_map(size: usize, guard: usize) -> Result<*mut c_void> {
     ret(unsafe { stafeto_stack_map(size, guard) }).map(|address| address as *mut c_void)
+}
+
+/// The main thread's stack: its lowest address and its size, when the layer's
+/// map holds the stack the loader made.
+pub(crate) fn main_stack() -> Option<(*mut c_void, usize)> {
+    let mut words = [0usize; 2];
+    (unsafe { stafeto_main_stack(words.as_mut_ptr()) } == 0)
+        .then_some((words[0] as *mut c_void, words[1]))
 }
 
 /// Frees the stacks and blocks of released threads that ended.
@@ -957,7 +1111,7 @@ impl Pal for Sys {
     }
 
     fn flock(fd: c_int, operation: c_int) -> Result<()> {
-        Err(Errno(ENOSYS))
+        ret(unsafe { stafeto_flock(fd, operation) } as isize).map(|_| ())
     }
 
     fn fstatat(fildes: c_int, path: Option<CStr>, mut buf: Out<stat>, flags: c_int) -> Result<()> {
@@ -1264,9 +1418,15 @@ impl Pal for Sys {
         len: usize,
         new_len: usize,
         flags: c_int,
-        args: *mut c_void,
+        _args: *mut c_void,
     ) -> Result<*mut c_void> {
-        Err(Errno(ENOSYS))
+        // The layer moves or resizes the mappings of a memfd and answers ENOSYS for any other.
+        let address = unsafe { stafeto_mremap(addr, len, new_len, flags) };
+        if (-4095..0).contains(&address) {
+            Err(Errno((-address) as c_int))
+        } else {
+            Ok(address as *mut c_void)
+        }
     }
 
     unsafe fn mprotect(addr: *mut c_void, len: usize, prot: c_int) -> Result<()> {
@@ -1348,6 +1508,10 @@ impl Pal for Sys {
         })
     }
 
+    unsafe fn rlct_start(os_tid: crate::pthread::OsTid) -> Result<()> {
+        ret(unsafe { stafeto_thread_start(os_tid.thread_id as c_int) } as isize).map(|_| ())
+    }
+
     unsafe fn rlct_kill(os_tid: crate::pthread::OsTid, signal: usize) -> Result<()> {
         signal::thread_kill(os_tid, signal)
     }
@@ -1375,9 +1539,15 @@ impl Pal for Sys {
             return Err(Errno(EINVAL));
         }
         let parts = unsafe { core::slice::from_raw_parts(iov, iovcnt as usize) };
+        check_total(parts)?;
         // The parts up to one without its buffer, which the read never
         // reaches (EFAULT when it is the first).
         let parts = valid_parts(parts)?;
+        // A file of the data volume takes the whole vector as one call.
+        let got = unsafe { stafeto_readv_data(fildes, parts.as_ptr(), parts.len() as c_int) };
+        if got != isize::MIN {
+            return ret(got).map(|n| n as usize);
+        }
         let total = parts
             .iter()
             .fold(0usize, |sum, p| sum.saturating_add(p.iov_len));
@@ -1569,9 +1739,15 @@ impl Pal for Sys {
             return Err(Errno(EINVAL));
         }
         let all = unsafe { core::slice::from_raw_parts(iov, iovcnt as usize) };
+        check_total(all)?;
         let parts = valid_parts(all)?;
         // A stream socket takes all the parts as one send.
         let sent = unsafe { stafeto_writev_socket(fildes, parts.as_ptr(), parts.len() as c_int) };
+        if sent != isize::MIN {
+            return ret(sent).map(|n| n as usize);
+        }
+        // A file of the data volume takes the whole vector as one call.
+        let sent = unsafe { stafeto_writev_data(fildes, parts.as_ptr(), parts.len() as c_int) };
         if sent != isize::MIN {
             return ret(sent).map(|n| n as usize);
         }
@@ -1580,8 +1756,8 @@ impl Pal for Sys {
             .fold(0usize, |sum, p| sum.saturating_add(p.iov_len));
         // Up to {PIPE_BUF} bytes go as one write: a pipe takes them whole,
         // and no other writer's bytes come between the parts.
-        if parts.len() > 1 && total <= crate::header::limits::PIPE_BUF as usize {
-            let mut bytes = [0u8; crate::header::limits::PIPE_BUF as usize];
+        if parts.len() > 1 && total <= crate::header::limits::LAYER_PIPE_ATOMIC as usize {
+            let mut bytes = [0u8; crate::header::limits::LAYER_PIPE_ATOMIC as usize];
             let mut at = 0;
             for part in parts {
                 unsafe {

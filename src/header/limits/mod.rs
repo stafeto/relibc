@@ -18,23 +18,38 @@ pub const PASS_MAX: usize = 128;
 /// Maximum number of bytes the implementation stores as a pathname in a
 /// user-supplied buffer of unspecified size, including the terminating null
 /// character. The stafeto layer takes paths of at most 512 bytes with
-/// their terminator (`proto_fs::MAX_PATH`); limits.h defines the same value
-/// (cbindgen.toml).
-#[cfg(not(stafeto))]
+/// their terminator (`proto_fs::MAX_PATH`); limits.h takes the 4096 of musl
+/// 1.2.5 (series 0.10), which a program built for musl carries as a number,
+/// and the layer answers ENAMETOOLONG for a longer path.
 pub const PATH_MAX: usize = 4096;
+/// The size of the buffers of the library for a path it hands to a call that
+/// starts a program (the search of `execvp`): what the layer takes on stafeto,
+/// where a handler may start a program on a small signal stack, and PATH_MAX
+/// elsewhere.
 #[cfg(stafeto)]
-pub const PATH_MAX: usize = 512;
+pub(crate) const PATH_BUF: usize = LAYER_PATH_MAX;
+#[cfg(not(stafeto))]
+pub(crate) const PATH_BUF: usize = PATH_MAX;
+/// stafeto: the longest path the services take with its terminator
+/// (`proto_fs::MAX_PATH` and one); the library resolves a longer pathname in pieces.
+#[cfg(stafeto)]
+pub(crate) const LAYER_PATH_MAX: usize = 512;
 /// Maximum length of the arguments of the exec functions with the
-/// environment: the stafeto layer takes 64 KiB of strings and pointers of
+/// environment: the stafeto layer takes 128 KiB of strings and pointers of
 /// `argv` and `envp` (proto_loader::ARG_MAX); limits.h defines the same
 /// value (cbindgen.toml).
 #[cfg(stafeto)]
-pub const ARG_MAX: usize = 65536;
-/// Maximum number of simultaneous supplementary group IDs per process.
-#[cfg(not(stafeto))]
-pub const NGROUPS_MAX: usize = 65536;
+pub const ARG_MAX: usize = 131072;
+/// stafeto: the strings and pointers of `argv` and `envp` the layer takes
+/// (`proto_loader::ARG_MAX`), which `sysconf(_SC_ARG_MAX)` says.
 #[cfg(stafeto)]
-pub const NGROUPS_MAX: usize = 16;
+pub(crate) const LAYER_ARG_MAX: usize = 131072;
+/// stafeto: the supplementary groups of a process record, which
+/// `sysconf(_SC_NGROUPS_MAX)` says.
+#[cfg(stafeto)]
+pub(crate) const LAYER_NGROUPS_MAX: usize = 32;
+/// Maximum number of simultaneous supplementary group IDs per process.
+pub const NGROUPS_MAX: usize = 32;
 /// Maximum number of `iovec` structures that one process has available for
 /// use with `readv()` or `writev()`.
 pub const IOV_MAX: c_int = 1024;
@@ -71,6 +86,7 @@ pub const SSIZE_MAX: ssize_t = 0x7FFF_FFFF;
 pub const SSIZE_MAX: ssize_t = 0x7FFF_FFFF_FFFF_FFFF;
 pub const UCHAR_MAX: c_uchar = 0xFF;
 pub const USHRT_MAX: c_ushort = 0xFFFF;
+/// cbindgen:ignore
 pub const UINT_MAX: c_uint = 0xFFFFFFFF;
 
 #[cfg(target_pointer_width = "32")]
@@ -160,24 +176,29 @@ pub const BC_STRING_MAX: c_long = _POSIX2_BC_STRING_MAX;
 pub const CHARCLASS_NAME_MAX: c_long = _POSIX2_CHARCLASS_NAME_MAX;
 pub const COLL_WEIGHTS_MAX: c_long = _POSIX2_COLL_WEIGHTS_MAX;
 pub const EXPR_NEST_MAX: c_long = _POSIX2_EXPR_NEST_MAX;
-pub const LINE_MAX: c_long = _POSIX2_LINE_MAX;
+pub const LINE_MAX: c_long = 4096;
 pub const RE_DUP_MAX: c_long = _POSIX2_RE_DUP_MAX;
 pub const HOST_NAME_MAX: c_long = _POSIX_HOST_NAME_MAX;
-pub const LOGIN_NAME_MAX: c_long = 255;
+pub const LOGIN_NAME_MAX: c_long = 256;
 pub const GETENTROPY_MAX: c_long = 256;
-/// Maximum number of links to a single file.
+/// Maximum number of links to a single file. On stafeto this is the value of pathconf for the
+/// volumes that keep a list of links; limits.h does not define LINK_MAX (it varies by path, and
+/// pathconf says 1 on the layered root and /data).
 #[cfg(not(stafeto))]
 pub const LINK_MAX: c_long = 127;
 #[cfg(stafeto)]
 pub const LINK_MAX: c_long = 384;
 /// Maximum number of bytes that is guaranteed to be atomic when writing to a
-/// pipe. The stafeto pipe service takes such a write in one message, at
-/// the minimum of POSIX ({_POSIX_PIPE_BUF}, `proto_pipe::ATOMIC`);
-/// limits.h defines the same value (cbindgen.toml).
-#[cfg(not(stafeto))]
-pub const PIPE_BUF: c_long = 4096;
+/// pipe. The stafeto service takes a page in one turn (`proto_pipe::ATOMIC`).
 #[cfg(stafeto)]
+pub const PIPE_BUF: c_long = 4096;
+#[cfg(not(stafeto))]
 pub const PIPE_BUF: c_long = 512;
+/// stafeto: the bytes the pipe service writes whole (`proto_pipe::ATOMIC`),
+/// which `pathconf(_PC_PIPE_BUF)` says; the layer joins the parts of a
+/// `writev` that fit it into one write.
+#[cfg(stafeto)]
+pub(crate) const LAYER_PIPE_ATOMIC: c_long = PIPE_BUF;
 /// Minimum number of bits needed to represent, as a signed integer value, the
 /// maximum size of a regular file allowed in the specified directory.
 pub const FILESIZEBITS: c_long = 64;
@@ -200,9 +221,9 @@ pub const POSIX_ALLOC_SIZE_MIN: c_long = 4096;
 
 // PTHREAD_DESTRUCTOR_ITERATIONS defined in bits file
 // TODO: What should this limit be? Both glibc and musl have it as 1024
-/// stafeto: 1024 keys at a time; a process has a few megabytes.
-pub const PTHREAD_KEYS_MAX: c_long = 1024;
-pub const PTHREAD_STACK_MIN: c_long = 65536;
+/// The values of musl 1.2.5 (series 0.10).
+pub const PTHREAD_KEYS_MAX: c_long = 128;
+pub const PTHREAD_STACK_MIN: c_long = 2048;
 /// Maximum number of symbolic links that can be reliably traversed in the
 /// resolution of a pathname in the absence of a loop. The stafeto file
 /// service follows 32 and answers ELOOP for the 33rd; limits.h defines the

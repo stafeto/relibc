@@ -727,12 +727,14 @@ pub extern "C" fn getlogin_r(name: *mut c_char, namesize: size_t) -> c_int {
     // that has a terminal. A process with no terminal has no login (ENXIO).
     #[repr(C)]
     struct Utmpx {
-        user: [c_char; 32],
-        id: [c_char; 4],
-        line: [c_char; 32],
-        pid: pid_t,
+        // struct utmpx of musl: 400 bytes.
         kind: c_short,
-        time: [i64; 2],
+        pad: c_short,
+        pid: pid_t,
+        line: [c_char; 32],
+        id: [c_char; 4],
+        user: [c_char; 32],
+        rest: [u8; 400 - 76 - 0],
     }
     const USER_PROCESS: c_short = 7;
     const LOGIN_PROCESS: c_short = 6;
@@ -1684,4 +1686,72 @@ pub unsafe extern "C" fn write(fildes: c_int, buf: *const c_void, nbyte: size_t)
 #[unsafe(no_mangle)]
 pub extern "C" fn gethostid() -> c_long {
     0
+}
+
+/// Non-POSIX (Linux). stafeto has no kernel copy: the call fails with ENOSYS, and Rust's std
+/// (the libc crate links the name) falls back to reading and writing.
+/// cbindgen:ignore
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sendfile(
+    _out_fd: c_int,
+    _in_fd: c_int,
+    _offset: *mut off_t,
+    _count: size_t,
+) -> ssize_t {
+    platform::ERRNO.set(crate::header::errno::ENOSYS);
+    -1
+}
+
+/// Non-POSIX (Linux). Fails with ENOSYS (see `sendfile`).
+/// cbindgen:ignore
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn splice(
+    _fd_in: c_int,
+    _off_in: *mut off_t,
+    _fd_out: c_int,
+    _off_out: *mut off_t,
+    _len: size_t,
+    _flags: c_uint,
+) -> ssize_t {
+    platform::ERRNO.set(crate::header::errno::ENOSYS);
+    -1
+}
+
+/// Non-POSIX (Linux). Fails with ENOSYS (see `sendfile`): `std::fs::copy` then copies by
+/// reading and writing.
+/// cbindgen:ignore
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn copy_file_range(
+    _fd_in: c_int,
+    _off_in: *mut off_t,
+    _fd_out: c_int,
+    _off_out: *mut off_t,
+    _len: size_t,
+    _flags: c_uint,
+) -> ssize_t {
+    platform::ERRNO.set(crate::header::errno::ENOSYS);
+    -1
+}
+
+/// Non-POSIX (GNU), see <https://www.man7.org/linux/man-pages/man3/exec.3.html>: `execvp` with
+/// the environment `envp`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn execvpe(
+    file: *const c_char,
+    argv: *const *mut c_char,
+    envp: *const *mut c_char,
+) -> c_int {
+    let saved = unsafe { platform::environ };
+    unsafe { platform::environ = envp.cast_mut() };
+    let status = unsafe { execvp(file, argv) };
+    let error = platform::ERRNO.get();
+    unsafe { platform::environ = saved };
+    platform::ERRNO.set(error);
+    status
+}
+
+/// Non-POSIX (Linux), see <https://www.man7.org/linux/man-pages/man2/gettid.2.html>.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gettid() -> pid_t {
+    Sys::gettid()
 }

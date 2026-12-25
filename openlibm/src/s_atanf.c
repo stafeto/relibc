@@ -61,6 +61,8 @@ atanf(float x)
 	    else     return -atanhi[3]-*(volatile float *)&atanlo[3];
 	} if (ix < 0x3ee00000) {	/* |x| < 0.4375 */
 	    if (ix < 0x39800000) {	/* |x| < 2**-12 */
+		if (ix < 0x00800000)	/* subnormal x: raise underflow */
+		    OLM_FORCE_EVAL(x*x);
 		if(huge+x>one) return x;	/* raise inexact */
 	    }
 	    id = -1;

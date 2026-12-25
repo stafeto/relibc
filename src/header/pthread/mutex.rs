@@ -111,7 +111,7 @@ pub unsafe extern "C" fn pthread_mutexattr_getprioceiling(
     attr: *const pthread_mutexattr_t,
     prioceiling: &mut c_int,
 ) -> c_int {
-    *prioceiling = unsafe { &*attr.cast::<RlctMutexAttr>() }.prioceiling;
+    *prioceiling = c_int::from(unsafe { &*attr.cast::<RlctMutexAttr>() }.prioceiling);
     0
 }
 
@@ -121,7 +121,7 @@ pub unsafe extern "C" fn pthread_mutexattr_getprotocol(
     attr: *const pthread_mutexattr_t,
     protocol: &mut c_int,
 ) -> c_int {
-    *protocol = unsafe { &*attr.cast::<RlctMutexAttr>() }.protocol;
+    *protocol = c_int::from(unsafe { &*attr.cast::<RlctMutexAttr>() }.protocol);
     0
 }
 
@@ -131,7 +131,7 @@ pub unsafe extern "C" fn pthread_mutexattr_getpshared(
     attr: *const pthread_mutexattr_t,
     pshared: &mut c_int,
 ) -> c_int {
-    *pshared = unsafe { &*attr.cast::<RlctMutexAttr>() }.pshared;
+    *pshared = unsafe { &*attr.cast::<RlctMutexAttr>() }.pshared();
     0
 }
 
@@ -141,7 +141,7 @@ pub unsafe extern "C" fn pthread_mutexattr_getrobust(
     attr: *const pthread_mutexattr_t,
     robust: &mut c_int,
 ) -> c_int {
-    *robust = unsafe { &*attr.cast::<RlctMutexAttr>() }.robust;
+    *robust = unsafe { &*attr.cast::<RlctMutexAttr>() }.robust();
     0
 }
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/pthread_mutexattr_gettype.html>.
@@ -150,7 +150,7 @@ pub unsafe extern "C" fn pthread_mutexattr_gettype(
     attr: *const pthread_mutexattr_t,
     ty: &mut c_int,
 ) -> c_int {
-    *ty = unsafe { &*attr.cast::<RlctMutexAttr>() }.ty;
+    *ty = c_int::from(unsafe { &*attr.cast::<RlctMutexAttr>() }.ty);
     0
 }
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/pthread_mutexattr_init.html>.
@@ -170,7 +170,7 @@ pub unsafe extern "C" fn pthread_mutexattr_setprioceiling(
     if !(1..=32).contains(&prioceiling) {
         return crate::header::errno::EINVAL;
     }
-    unsafe { &mut *attr.cast::<RlctMutexAttr>() }.prioceiling = prioceiling;
+    unsafe { &mut *attr.cast::<RlctMutexAttr>() }.prioceiling = prioceiling as u8;
     0
 }
 
@@ -186,7 +186,7 @@ pub unsafe extern "C" fn pthread_mutexattr_setprotocol(
     ) {
         return crate::header::errno::EINVAL;
     }
-    unsafe { &mut *attr.cast::<RlctMutexAttr>() }.protocol = protocol;
+    unsafe { &mut *attr.cast::<RlctMutexAttr>() }.protocol = protocol as u8;
     0
 }
 
@@ -199,7 +199,7 @@ pub unsafe extern "C" fn pthread_mutexattr_setpshared(
     if !matches!(pshared, PTHREAD_PROCESS_PRIVATE | PTHREAD_PROCESS_SHARED) {
         return crate::header::errno::EINVAL;
     }
-    unsafe { &mut *attr.cast::<RlctMutexAttr>() }.pshared = pshared;
+    unsafe { &mut *attr.cast::<RlctMutexAttr>() }.set_pshared(pshared);
     0
 }
 
@@ -209,7 +209,10 @@ pub unsafe extern "C" fn pthread_mutexattr_setrobust(
     attr: *mut pthread_mutexattr_t,
     robust: c_int,
 ) -> c_int {
-    unsafe { &mut *attr.cast::<RlctMutexAttr>() }.robust = robust;
+    if !matches!(robust, PTHREAD_MUTEX_STALLED | PTHREAD_MUTEX_ROBUST) {
+        return crate::header::errno::EINVAL;
+    }
+    unsafe { &mut *attr.cast::<RlctMutexAttr>() }.set_robust(robust);
     0
 }
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/pthread_mutexattr_settype.html>.
@@ -220,37 +223,74 @@ pub unsafe extern "C" fn pthread_mutexattr_settype(
 ) -> c_int {
     if !matches!(
         ty,
-        PTHREAD_MUTEX_DEFAULT
-            | PTHREAD_MUTEX_ERRORCHECK
-            | PTHREAD_MUTEX_NORMAL
-            | PTHREAD_MUTEX_RECURSIVE
+        PTHREAD_MUTEX_NORMAL | PTHREAD_MUTEX_ERRORCHECK | PTHREAD_MUTEX_RECURSIVE
     ) {
         return crate::header::errno::EINVAL;
     }
-    unsafe { &mut *attr.cast::<RlctMutexAttr>() }.ty = ty;
+    unsafe { &mut *attr.cast::<RlctMutexAttr>() }.ty = ty as u8;
     0
 }
 
+/// The attributes of a mutex in the 4 bytes of musl's `pthread_mutexattr_t`.
 #[repr(C)]
 #[derive(Clone)]
 pub(crate) struct RlctMutexAttr {
-    pub prioceiling: c_int,
-    pub protocol: c_int,
-    pub pshared: c_int,
-    pub robust: c_int,
-    pub ty: c_int,
+    /// 1 to 32.
+    pub prioceiling: u8,
+    /// PTHREAD_PRIO_NONE, PTHREAD_PRIO_INHERIT or PTHREAD_PRIO_PROTECT.
+    pub protocol: u8,
+    /// PTHREAD_MUTEX_NORMAL, PTHREAD_MUTEX_RECURSIVE or PTHREAD_MUTEX_ERRORCHECK.
+    pub ty: u8,
+    /// `SHARED` for PTHREAD_PROCESS_SHARED, `ROBUST` for PTHREAD_MUTEX_ROBUST.
+    bits: u8,
 }
+
+const ATTR_SHARED: u8 = 1;
+const ATTR_ROBUST: u8 = 2;
 
 impl RlctMutexAttr {
     pub const fn default_const() -> Self {
         Self {
-            robust: PTHREAD_MUTEX_STALLED,
-            pshared: PTHREAD_PROCESS_PRIVATE,
-            protocol: PTHREAD_PRIO_NONE,
+            bits: 0,
+            protocol: PTHREAD_PRIO_NONE as u8,
             // The highest priority: a mutex of PTHREAD_PRIO_PROTECT with no
             // ceiling of its own can be locked by any thread.
             prioceiling: 32,
-            ty: PTHREAD_MUTEX_DEFAULT,
+            ty: PTHREAD_MUTEX_DEFAULT as u8,
+        }
+    }
+    /// The attributes of a recursive mutex, which the library's own locks use.
+    pub const fn recursive() -> Self {
+        let mut attr = Self::default_const();
+        attr.ty = PTHREAD_MUTEX_RECURSIVE as u8;
+        attr
+    }
+    pub const fn pshared(&self) -> c_int {
+        if self.bits & ATTR_SHARED != 0 {
+            PTHREAD_PROCESS_SHARED
+        } else {
+            PTHREAD_PROCESS_PRIVATE
+        }
+    }
+    pub fn set_pshared(&mut self, pshared: c_int) {
+        if pshared == PTHREAD_PROCESS_SHARED {
+            self.bits |= ATTR_SHARED;
+        } else {
+            self.bits &= !ATTR_SHARED;
+        }
+    }
+    pub const fn robust(&self) -> c_int {
+        if self.bits & ATTR_ROBUST != 0 {
+            PTHREAD_MUTEX_ROBUST
+        } else {
+            PTHREAD_MUTEX_STALLED
+        }
+    }
+    pub fn set_robust(&mut self, robust: c_int) {
+        if robust == PTHREAD_MUTEX_ROBUST {
+            self.bits |= ATTR_ROBUST;
+        } else {
+            self.bits &= !ATTR_ROBUST;
         }
     }
 }

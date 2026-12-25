@@ -243,3 +243,13 @@ pub unsafe extern "C" fn sched_getaffinity(
 pub extern "C" fn sched_getcpu() -> c_int {
     Sys::cpu_current()
 }
+
+/// The number of bits set in the first `size` bytes of `set`: what musl's `CPU_COUNT` calls.
+///
+/// # Safety
+/// `set` points to `size` readable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __sched_cpucount(size: usize, set: *const cpu_set_t) -> c_int {
+    let bytes = unsafe { core::slice::from_raw_parts(set.cast::<u8>(), size) };
+    bytes.iter().map(|b| b.count_ones() as c_int).sum()
+}

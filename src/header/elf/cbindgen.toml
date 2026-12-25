@@ -1,5 +1,10 @@
 sys_includes = ["stdint.h"]
 after_includes = """
+#define SHT_LOUSER 0x80000000 // unsigned int, as in musl 1.2.5
+#define SHT_HIUSER 0x8fffffff
+#define SHF_MASKPROC 0xf0000000
+#define SHF_EXCLUDE (1U << 31)
+#define PF_MASKPROC 0xf0000000
 #define ELFMAG \"\\x7f\" \"ELF\"
 
 #define ELF32_ST_BIND(val)      (((unsigned char) (val)) >> 4)

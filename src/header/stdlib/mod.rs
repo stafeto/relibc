@@ -50,19 +50,40 @@ pub const EXIT_SUCCESS: c_int = 0;
 pub const RAND_MAX: c_int = 2_147_483_647;
 
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/basedefs/stdlib.h.html>.
-//Maximum number of bytes in a multibyte character for the current locale
+//Maximum number of bytes in a multibyte character in any locale; the header's
+//MB_CUR_MAX is a call of `__ctype_get_mb_cur_max`.
+/// cbindgen:ignore
 pub const MB_CUR_MAX: c_int = 4;
+
+/// Maximum number of bytes in a multibyte character for the current locale
+/// (what musl's `MB_CUR_MAX` expands to): 1 in the locale "C", 4 in a UTF-8 one.
+#[unsafe(no_mangle)]
+pub extern "C" fn __ctype_get_mb_cur_max() -> size_t {
+    if crate::header::locale::ctype_is_utf8() {
+        MB_CUR_MAX as size_t
+    } else {
+        1
+    }
+}
 /// Actually specified for `limits.h`?
 //Maximum number of bytes in a multibyte characters for any locale
 pub const MB_LEN_MAX: c_int = 4;
 
-static ATEXIT_FUNCS: RawCell<[Option<extern "C" fn()>; 32]> = RawCell::new([None; 32]);
 static AT_QUICK_EXIT_FUNCS: RawCell<[Option<extern "C" fn()>; 32]> = RawCell::new([None; 32]);
 static L64A_BUFFER: RawCell<[c_char; 7]> = RawCell::new([0; 7]); // up to 6 digits plus null terminator
 static mut RNG: Option<XorShiftRng> = None;
 
 // TODO: This could be const fn, but the trait system won't allow that.
 static RNG_SAMPLER: Once<Uniform<c_int>> = Once::new();
+
+/// The generator of `rand` for `seed`: each of its four words is the seed.
+fn seeded_rng(seed: c_uint) -> XorShiftRng {
+    let mut bytes = [0; 16];
+    for word in bytes.chunks_exact_mut(4) {
+        word.copy_from_slice(&seed.to_le_bytes());
+    }
+    XorShiftRng::from_seed(bytes)
+}
 
 fn rng_sampler() -> &'static Uniform<c_int> {
     RNG_SAMPLER.call_once(|| Uniform::new_inclusive(0, RAND_MAX).expect("within bounds"))
@@ -187,17 +208,30 @@ pub unsafe extern "C" fn at_quick_exit(func: Option<extern "C" fn()>) -> c_int {
     1
 }
 
+/// The function of `atexit` behind `__cxa_atexit`'s signature.
+extern "C" fn call_atexit_function(function: *mut c_void) {
+    // SAFETY: `atexit` registered a function pointer as the argument.
+    let function: extern "C" fn() = unsafe { mem::transmute(function) };
+    function();
+}
+
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/atexit.html>.
+///
+/// The functions share one list with the destructors of static objects that
+/// `__cxa_atexit` registers, so that `exit` runs both in the reverse order of
+/// their registration, as C++ requires. The list has no fixed size.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn atexit(func: Option<extern "C" fn()>) -> c_int {
-    for i in 0..unsafe { ATEXIT_FUNCS.unsafe_ref().len() } {
-        if unsafe { ATEXIT_FUNCS.unsafe_ref() }[i].is_none() {
-            (unsafe { ATEXIT_FUNCS.unsafe_mut() })[i] = func;
-            return 0;
-        }
+    let Some(func) = func else {
+        return 0;
+    };
+    unsafe {
+        crate::cxa::__cxa_atexit(
+            Some(call_atexit_function),
+            func as *mut c_void,
+            ptr::null_mut(),
+        )
     }
-
-    1
 }
 
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/atof.html>.
@@ -379,11 +413,11 @@ pub unsafe extern "C" fn exit(status: c_int) -> ! {
         static __fini_array_end: extern "C" fn();
     }
 
-    for i in (0..unsafe { ATEXIT_FUNCS.unsafe_ref().len() }).rev() {
-        if let Some(func) = unsafe { ATEXIT_FUNCS.unsafe_ref() }[i] {
-            (func)();
-        }
-    }
+    // The thread-local objects of the calling thread go first, then the
+    // functions of atexit and the destructors of the static objects, newest
+    // first (C++: [basic.start.term]).
+    unsafe { crate::cxa::__cxa_thread_finalize() };
+    unsafe { crate::cxa::__cxa_finalize(ptr::null_mut()) };
 
     // Look for the neighbor functions in memory until the end
     let mut f = core::ptr::from_ref(unsafe { &__fini_array_end });
@@ -486,11 +520,15 @@ unsafe fn find_env(search: *const c_char) -> Option<(usize, *mut c_char)> {
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/secure_getenv.html>.
 ///
 /// The environment is not consulted by a program that runs with the privileges
-/// of another user than the one who started it.
+/// of another user than the one who started it, or that started in the secure
+/// mode (AT_SECURE of the auxiliary vector, as `setlocale` reads it).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn secure_getenv(name: *const c_char) -> *mut c_char {
     use crate::header::unistd::{getegid, geteuid, getgid, getuid};
-    if getuid() != geteuid() || getgid() != getegid() {
+    let errno = crate::platform::ERRNO.get();
+    let secure = crate::header::sys_auxv::getauxval(crate::header::elf::AT_SECURE as _) != 0;
+    crate::platform::ERRNO.set(errno);
+    if secure || getuid() != geteuid() || getgid() != getegid() {
         return ptr::null_mut();
     }
     unsafe { getenv(name) }
@@ -806,7 +844,11 @@ pub unsafe extern "C" fn mbstowcs(pwcs: *mut wchar_t, mut s: *const c_char, n: s
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mbtowc(pwc: *mut wchar_t, s: *const c_char, n: size_t) -> c_int {
     let mut state: mbstate_t = mbstate_t::new();
-    (unsafe { mbrtowc(pwc, s, n, &raw mut state) }) as c_int
+    // An incomplete character is -1 here (mbtowc keeps no state).
+    match unsafe { mbrtowc(pwc, s, n, &raw mut state) } {
+        r if r == (-2isize).cast_unsigned() => -1,
+        r => r as c_int,
+    }
 }
 
 /// What one try of a temporary name came to.
@@ -1275,7 +1317,8 @@ pub unsafe extern "C" fn rand() -> c_int {
         match RNG {
             Some(ref mut rng) => rng_sampler().sample(rng),
             None => {
-                let mut rng = XorShiftRng::from_seed([1; 16]);
+                // Before any srand the sequence is that of srand(1).
+                let mut rng = seeded_rng(1);
                 let ret = rng_sampler().sample(&mut rng);
                 RNG = Some(rng);
                 ret
@@ -1510,7 +1553,7 @@ pub unsafe extern "C" fn setstate(state: *mut c_char) -> *mut c_char {
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/rand.html>.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn srand(seed: c_uint) {
-    unsafe { RNG = Some(XorShiftRng::from_seed([seed as u8; 16])) };
+    unsafe { RNG = Some(seeded_rng(seed)) };
 }
 
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/drand48.html>.
@@ -1648,83 +1691,46 @@ pub fn convert_integer(orig_s: CStr, base: c_int) -> Option<(c_ulong, CStr, bool
     }
 }
 
-/// Whether `s` (after the sign) starts a hexadecimal floating constant: "0x"
-/// and a hexadecimal digit, or a point and a hexadecimal digit.
-pub(crate) fn hex_float_ahead(s: &[u8]) -> bool {
-    match s {
-        [b'0', x, rest @ ..] if x | 0x20 == b'x' => match rest {
-            [d, ..] if d.is_ascii_hexdigit() => true,
-            [b'.', d, ..] => d.is_ascii_hexdigit(),
-            _ => false,
-        },
-        _ => false,
-    }
-}
-
-/// The length of the longest decimal floating constant at the start of `s`
-/// (digits with an optional point, and an exponent when it has digits), 0
-/// for none.
-pub(crate) fn decimal_prefix(s: &[u8]) -> usize {
-    let mut i = 0;
-    let mut digits = 0;
-    while i < s.len() && s[i].is_ascii_digit() {
-        i += 1;
-        digits += 1;
-    }
-    if i < s.len() && s[i] == b'.' {
-        i += 1;
-        while i < s.len() && s[i].is_ascii_digit() {
-            i += 1;
-            digits += 1;
-        }
-    }
-    if digits == 0 {
-        return 0;
-    }
-    if i < s.len() && s[i] | 0x20 == b'e' {
-        let mut j = i + 1;
-        if j < s.len() && (s[j] == b'+' || s[j] == b'-') {
-            j += 1;
-        }
-        let first = j;
-        while j < s.len() && s[j].is_ascii_digit() {
-            j += 1;
-        }
-        if j > first {
-            i = j;
-        }
-    }
-    i
-}
-
-/// Whether the mantissa of the decimal constant `s` has a digit but zero.
-pub(crate) fn has_nonzero_digit(s: &[u8]) -> bool {
-    for &c in s {
-        if c | 0x20 == b'e' {
-            return false;
-        }
-        if (b'1'..=b'9').contains(&c) {
-            return true;
-        }
-    }
-    false
+unsafe extern "C" {
+    // The scanner of floating-point text, src/c/floatscan.c.
+    fn relibc_strtod(s: *const c_char, endptr: *mut *mut c_char) -> c_double;
+    fn relibc_strtof(s: *const c_char, endptr: *mut *mut c_char) -> c_float;
 }
 
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/strtod.html>.
-#[expect(clippy::cast_lossless)] // not all users of `strto_float_impl!` are lossless
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn strtod(s: *const c_char, endptr: *mut *mut c_char) -> c_double {
-    strto_float_impl!(c_double, unsafe { CStr::from_ptr(s) }, unsafe {
-        endptr.as_mut()
-    })
+    unsafe { relibc_strtod(s, endptr) }
 }
 
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/strtod.html>.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn strtof(s: *const c_char, endptr: *mut *mut c_char) -> c_float {
-    strto_float_impl!(c_float, unsafe { CStr::from_ptr(s) }, unsafe {
-        endptr.as_mut()
-    })
+    unsafe { relibc_strtof(s, endptr) }
+}
+
+/// Non-POSIX (glibc, musl and the BSDs have it; libc++ calls it), see
+/// <https://www.man7.org/linux/man-pages/man3/strtod_l.3.html>.
+///
+/// The conversion of `strtod` does not depend on the locale (the decimal point
+/// is always `.`), so the locale argument is not read.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn strtod_l(
+    s: *const c_char,
+    endptr: *mut *mut c_char,
+    _loc: super::bits_locale_t::locale_t,
+) -> c_double {
+    unsafe { strtod(s, endptr) }
+}
+
+/// Non-POSIX, see `strtod_l`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn strtof_l(
+    s: *const c_char,
+    endptr: *mut *mut c_char,
+    _loc: super::bits_locale_t::locale_t,
+) -> c_float {
+    unsafe { strtof(s, endptr) }
 }
 
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/strtol.html>.
@@ -1982,4 +1988,23 @@ pub unsafe extern "C" fn wctomb(s: *mut c_char, wc: wchar_t) -> c_int {
     }
 
     result as c_int
+}
+
+/// Non-POSIX (glibc and musl), see <https://www.man7.org/linux/man-pages/man3/clearenv.3.html>.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn clearenv() -> c_int {
+    {
+        let our_environ = unsafe { &mut *platform::OUR_ENVIRON.as_mut_ptr() };
+        our_environ.clear();
+        our_environ.push(core::ptr::null_mut());
+    }
+    unsafe { platform::environ = platform::OUR_ENVIRON.unsafe_mut().as_mut_ptr() };
+    0
+}
+
+/// Non-POSIX (BSD, glibc and musl). The system keeps no load averages: returns -1, as when
+/// the source is unreadable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn getloadavg(_loadavg: *mut c_double, _nelem: c_int) -> c_int {
+    -1
 }
