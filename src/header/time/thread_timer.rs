@@ -548,8 +548,11 @@ pub fn settime(id: timer_t, flags: c_int, value: &itimerspec) -> Option<Result<i
     // The epoch rises under the lock: the helper that counted an expiry of
     // the old setting sees it before it gives the notice.
     timer.epoch.fetch_add(1, Ordering::SeqCst);
+    // Held over the unlock: a deletion by another thread may free the timer
+    // from then on.
+    let notices = timer.notices.clone();
     drop(inner);
-    timer.notices.ring();
+    notices.ring();
     if remote != 0 {
         // A new setting starts a new signal: the service forgets the overrun
         // of the last (a disarming of its place, which never arms).

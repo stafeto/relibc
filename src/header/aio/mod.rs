@@ -249,7 +249,8 @@ pub(crate) unsafe fn notify_event_counted(
             // The count of the timer's live notices goes down when the thread
             // ends, whether the function returns, calls pthread_exit or is
             // cancelled: a cleanup handler under those of the function does
-            // it, and nothing can refuse it.
+            // it, and nothing can refuse it. The destructors of the thread's
+            // keys run after, so the next notice may run beside them.
             match flight {
                 Some(notices) => {
                     let raw = alloc::sync::Arc::into_raw(notices).cast::<c_void>().cast_mut();
