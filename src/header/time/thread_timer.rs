@@ -56,7 +56,7 @@ use crate::{
         Pal, Sys,
         types::{c_int, c_void, clockid_t, pthread_attr_t, pthread_t, timer_t},
     },
-    sync::{Mutex, futex_wait, futex_wake},
+    sync::{Mutex, futex_wait},
 };
 
 /// Set in the identifier of a timer of this module.
@@ -74,9 +74,14 @@ struct Inner {
     interval: u64,
     /// The expiries that came while the previous notice was not yet given.
     overrun: c_int,
-    /// SIGEV_THREAD: the expiries that came while a notice was still running;
-    /// the next notice takes them as its overrun.
+    /// SIGEV_THREAD: the expiries no notice has been given for (one was
+    /// running, or its thread was refused); the next notice takes them, as
+    /// soon as none is running.
     coalesced: u64,
+    /// The time (ns, CLOCK_MONOTONIC) before which the helper does not try
+    /// `coalesced` again after a refusal; `u64::MAX`: the next expiry of a
+    /// periodic timer does.
+    held: u64,
 }
 
 struct Timer {
@@ -87,19 +92,26 @@ struct Timer {
     inner: Mutex<Inner>,
     /// The `timer_t` of the place in the service, 0 when the timer has none.
     remote: AtomicUsize,
-    /// Counts the changes the helper must look at.
+    /// Counts the settings of the timer: an expiry counted under an old one
+    /// gives no notice.
     epoch: AtomicU32,
     gone: AtomicBool,
-    /// The threads of SIGEV_THREAD notices that have not ended. A thread
+    /// The threads of SIGEV_THREAD notices that have not ended, and the word
+    /// the helper sleeps on: a setting, a deletion and the end of a notice
+    /// ring it. A thread
     /// is made for an expiry and the helper may make them faster than
     /// they run (they start on its processor, at its level): while
     /// `MAX_NOTICES` are alive the expiries are coalesced into the overrun
     /// of the next notice.
-    notices: Arc<AtomicU32>,
+    notices: Arc<aio::Notices>,
 }
 
 /// The notice threads of one timer that may be alive together.
 const MAX_NOTICES: u32 = 1;
+
+/// How long the helper of a timer that fires once waits after a refused
+/// notice thread before it asks again (ns).
+const RETRY: u64 = 10_000_000;
 
 unsafe impl Send for Timer {}
 unsafe impl Sync for Timer {}
@@ -222,7 +234,49 @@ pub fn is_thread_timer(id: timer_t) -> bool {
 
 fn changed(timer: &Timer) {
     timer.epoch.fetch_add(1, Ordering::SeqCst);
-    futex_wake(&timer.epoch, 1);
+    timer.notices.ring();
+}
+
+/// SIGEV_THREAD: a notice for the `count` expiries just counted and for those
+/// that wait, under the setting `seen`. The helper is the only maker of these
+/// threads. A notice that is still running keeps the expiries, and its end
+/// wakes the helper, so the function never runs beside itself and the notices
+/// stay in order.
+fn give(timer: &Timer, seen: u32, count: u64) {
+    let mut inner = timer.inner.lock();
+    // A new setting made since the count was taken (it raised the epoch
+    // under the lock) ends the expiry of the old.
+    if timer.epoch.load(Ordering::SeqCst) != seen {
+        return;
+    }
+    let total = inner.coalesced.saturating_add(count);
+    if total == 0 || timer.notices.alive.load(Ordering::Acquire) >= MAX_NOTICES {
+        inner.coalesced = total;
+        return;
+    }
+    let overrun = (total - 1).min(i32::MAX as u64) as c_int;
+    inner.overrun = overrun;
+    inner.coalesced = 0;
+    inner.held = 0;
+    timer.notices.alive.fetch_add(1, Ordering::AcqRel);
+    drop(inner);
+    if unsafe { aio::notify_event_counted(&timer.event, Some(timer.notices.clone())) } {
+        return;
+    }
+    // A refused notice leaves its expiry and its overrun to a later one,
+    // unless a new setting ended them meanwhile.
+    let mut inner = timer.inner.lock();
+    if timer.epoch.load(Ordering::SeqCst) == seen {
+        inner.coalesced = inner
+            .coalesced
+            .saturating_add(overrun as u64)
+            .saturating_add(1);
+        inner.held = if inner.interval > 0 {
+            u64::MAX
+        } else {
+            now(CLOCK_MONOTONIC).saturating_add(RETRY)
+        };
+    }
 }
 
 extern "C" fn helper(arg: *mut c_void) -> *mut c_void {
@@ -233,7 +287,9 @@ extern "C" fn helper(arg: *mut c_void) -> *mut c_void {
     }
     let timer = unsafe { &*(arg as *const Timer) };
     loop {
-        let (seen, until) = {
+        // Read before the look at the timer: a ring after it ends the wait.
+        let rung = timer.notices.bell.load(Ordering::SeqCst);
+        let until = {
             let mut inner = timer.inner.lock();
             if timer.gone.load(Ordering::Acquire) {
                 drop(inner);
@@ -242,89 +298,74 @@ extern "C" fn helper(arg: *mut c_void) -> *mut c_void {
                 return ptr::null_mut();
             }
             let seen = timer.epoch.load(Ordering::SeqCst);
-            if !inner.armed {
-                (seen, None)
+            let at = if inner.armed {
+                now(base(timer, &inner))
             } else {
-                let at = now(base(timer, &inner));
-                if at >= inner.next {
-                    let count = if inner.interval > 0 {
-                        let missed = (at - inner.next) / inner.interval;
-                        inner.next += (missed + 1) * inner.interval;
-                        // The overrun of a SIGEV_THREAD notice is set when the
-                        // notice is made (below).
-                        if timer.event.sigev_notify != SIGEV_THREAD {
-                            inner.overrun = missed.min(i32::MAX as u64) as c_int;
-                        }
-                        missed.saturating_add(1)
-                    } else {
-                        inner.armed = false;
+                0
+            };
+            // Expiries that wait for a notice, with none running.
+            let waiting = inner.coalesced > 0
+                && timer.notices.alive.load(Ordering::Acquire) < MAX_NOTICES;
+            if inner.armed && at >= inner.next {
+                let count = if inner.interval > 0 {
+                    let missed = (at - inner.next) / inner.interval;
+                    inner.next += (missed + 1) * inner.interval;
+                    // The overrun of a SIGEV_THREAD notice is set when the
+                    // notice is made (`give`).
+                    if timer.event.sigev_notify != SIGEV_THREAD {
+                        inner.overrun = missed.min(i32::MAX as u64) as c_int;
+                    }
+                    missed.saturating_add(1)
+                } else {
+                    inner.armed = false;
+                    if timer.event.sigev_notify != SIGEV_THREAD {
                         inner.overrun = 0;
-                        1
-                    };
-                    drop(inner);
-                    // A new setting made since the count was taken (it raised
-                    // the epoch under the lock) ends the expiry of the old: no
-                    // notice of the old setting comes after the new one.
-                    if timer.epoch.load(Ordering::SeqCst) != seen {
-                        continue;
                     }
-                    let remote = timer.remote.load(Ordering::Acquire);
-                    if remote != 0 {
-                        timer_fire(remote, count);
-                    } else if timer.event.sigev_notify == SIGEV_THREAD {
-                        // The helper is the only maker of these threads. A
-                        // notice that is still running makes the expiries
-                        // that come meanwhile one: the next notice takes them
-                        // as its overrun, so the function never runs beside
-                        // itself and the notices stay in order.
-                        let mut inner = timer.inner.lock();
-                        if timer.notices.load(Ordering::Acquire) >= MAX_NOTICES {
-                            inner.coalesced = inner.coalesced.saturating_add(count);
-                        } else {
-                            inner.overrun = inner
-                                .coalesced
-                                .saturating_add(count - 1)
-                                .min(i32::MAX as u64)
-                                as c_int;
-                            inner.coalesced = 0;
-                            timer.notices.fetch_add(1, Ordering::AcqRel);
-                            let overrun = inner.overrun;
-                            drop(inner);
-                            let given = unsafe {
-                                aio::notify_event_counted(&timer.event, Some(timer.notices.clone()))
-                            };
-                            // A refused notice leaves its expiry and its overrun to the
-                            // next one, unless a new setting ended them meanwhile.
-                            if !given {
-                                let mut inner = timer.inner.lock();
-                                if timer.epoch.load(Ordering::SeqCst) == seen {
-                                    inner.coalesced = inner
-                                        .coalesced
-                                        .saturating_add(overrun as u64)
-                                        .saturating_add(1);
-                                }
-                            }
-                        }
-                    } else {
-                        unsafe { aio::notify_event(&timer.event) };
-                    }
+                    1
+                };
+                drop(inner);
+                // A new setting made since the count was taken (it raised
+                // the epoch under the lock) ends the expiry of the old: no
+                // notice of the old setting comes after the new one.
+                if timer.epoch.load(Ordering::SeqCst) != seen {
                     continue;
                 }
-                if timer.cpu {
-                    // Its time cannot pass faster than the time of the
-                    // monotonic clock: look again after a part of the time
-                    // that is left.
-                    let left = inner.next - at;
-                    (seen, Some(now(CLOCK_MONOTONIC) + (left / 4).max(1_000_000)))
-                } else if inner.calendar {
-                    (seen, Some(now(CLOCK_MONOTONIC) + (inner.next - at).min(LOOK)))
+                let remote = timer.remote.load(Ordering::Acquire);
+                if remote != 0 {
+                    timer_fire(remote, count);
+                } else if timer.event.sigev_notify == SIGEV_THREAD {
+                    give(timer, seen, count);
                 } else {
-                    (seen, Some(inner.next))
+                    unsafe { aio::notify_event(&timer.event) };
                 }
+                continue;
+            }
+            if waiting && inner.held != u64::MAX && now(CLOCK_MONOTONIC) >= inner.held {
+                drop(inner);
+                give(timer, seen, 0);
+                continue;
+            }
+            let until = if !inner.armed {
+                None
+            } else if timer.cpu {
+                // Its time cannot pass faster than the time of the
+                // monotonic clock: look again after a part of the time
+                // that is left.
+                let left = inner.next - at;
+                Some(now(CLOCK_MONOTONIC) + (left / 4).max(1_000_000))
+            } else if inner.calendar {
+                Some(now(CLOCK_MONOTONIC) + (inner.next - at).min(LOOK))
+            } else {
+                Some(inner.next)
+            };
+            if waiting && inner.held != u64::MAX {
+                Some(until.map_or(inner.held, |until| until.min(inner.held)))
+            } else {
+                until
             }
         };
         let deadline = until.map(to_timespec);
-        futex_wait(&timer.epoch, seen, deadline.as_ref());
+        futex_wait(&timer.notices.bell, rung, deadline.as_ref());
     }
 }
 
@@ -362,11 +403,12 @@ pub fn create(clock: clockid_t, event: &sigevent) -> Result<timer_t, Errno> {
             interval: 0,
             overrun: 0,
             coalesced: 0,
+            held: 0,
         }),
         remote: AtomicUsize::new(0),
         epoch: AtomicU32::new(0),
         gone: AtomicBool::new(false),
-        notices: Arc::new(AtomicU32::new(0)),
+        notices: Arc::new(aio::Notices::default()),
     }));
     let id = (timer as usize | TAG) as timer_t;
     REGISTRY.lock().push(timer as usize);
@@ -485,6 +527,8 @@ pub fn settime(id: timer_t, flags: c_int, value: &itimerspec) -> Option<Result<i
     let mono = now(if timer.cpu { timer.clock } else { CLOCK_MONOTONIC });
     if value.it_value.tv_sec == 0 && value.it_value.tv_nsec == 0 {
         inner.armed = false;
+        inner.coalesced = 0;
+        inner.held = 0;
     } else {
         let given = to_ns(&value.it_value);
         let absolute = flags & TIMER_ABSTIME != 0;
@@ -497,6 +541,7 @@ pub fn settime(id: timer_t, flags: c_int, value: &itimerspec) -> Option<Result<i
         inner.interval = to_ns(&value.it_interval);
         inner.overrun = 0;
         inner.coalesced = 0;
+        inner.held = 0;
         inner.armed = true;
     }
     let remote = timer.remote.load(Ordering::Acquire);
@@ -504,7 +549,7 @@ pub fn settime(id: timer_t, flags: c_int, value: &itimerspec) -> Option<Result<i
     // the old setting sees it before it gives the notice.
     timer.epoch.fetch_add(1, Ordering::SeqCst);
     drop(inner);
-    futex_wake(&timer.epoch, 1);
+    timer.notices.ring();
     if remote != 0 {
         // A new setting starts a new signal: the service forgets the overrun
         // of the last (a disarming of its place, which never arms).
