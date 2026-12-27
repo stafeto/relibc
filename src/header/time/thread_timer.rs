@@ -722,7 +722,8 @@ pub fn settime(
     let old = wanted.then(|| Shown::copy(timer, inner));
     if value.it_value.tv_sec == 0 && value.it_value.tv_nsec == 0 {
         inner.armed = false;
-        // A disarmed timer has no interval, whatever the call gave.
+        // A disarmed timer has no interval, whatever the call gave: a
+        // `timer_gettime` then reads 0 for it, as on Linux.
         inner.interval = 0;
         inner.coalesced = 0;
         inner.held = 0;
