@@ -757,7 +757,7 @@ pub unsafe extern "C" fn timer_settime(
         return Err(Errno(EINVAL)).or_minus_one_errno();
     };
     #[cfg(stafeto)]
-    if let Some(done) = thread_timer::settime(timerid, flags, value) {
+    if let Some(done) = thread_timer::settime(timerid, flags, value, ovalue.is_some()) {
         return match done {
             Ok(old) => {
                 if let Some(mut out) = ovalue {

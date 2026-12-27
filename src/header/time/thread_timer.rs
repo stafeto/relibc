@@ -26,8 +26,9 @@
 
 use super::timer_left::time_left;
 use crate::platform::sys::timer_fire;
-use alloc::{boxed::Box, sync::Arc, vec::Vec};
+use alloc::{boxed::Box, sync::Arc};
 use core::{
+    cell::UnsafeCell,
     mem::MaybeUninit,
     ptr,
     sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
@@ -56,11 +57,53 @@ use crate::{
         Pal, Sys,
         types::{c_int, c_void, clockid_t, pthread_attr_t, pthread_t, timer_t},
     },
-    sync::{Mutex, futex_wait},
+    sync::{
+        Mutex, futex_wait,
+        section::SectionGuard,
+    },
 };
+
+/// For stafeto's probes, which no shipped library has:
+/// `stafeto_probe_timer_locked` runs a function under the lock of the thread
+/// timers, and `stafeto_probe_timer_hold` has the next `timer_settime` or
+/// `timer_gettime` on one run a function with that lock free:
+/// `timer_settime` between reading its clock and its hold, `timer_gettime`
+/// between its hold and reading the clock.
+#[cfg(feature = "probe-timer-hold")]
+mod probe {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    static HOLD: AtomicUsize = AtomicUsize::new(0);
+
+    /// cbindgen:ignore
+    #[unsafe(no_mangle)]
+    pub extern "C" fn stafeto_probe_timer_hold(run: extern "C" fn()) {
+        HOLD.store(run as usize, Ordering::Release);
+    }
+
+    /// cbindgen:ignore
+    #[unsafe(no_mangle)]
+    pub extern "C" fn stafeto_probe_timer_locked(run: extern "C" fn()) {
+        let _timers = super::timers();
+        run();
+    }
+
+    pub(super) fn held() {
+        let run = HOLD.swap(0, Ordering::AcqRel);
+        if run != 0 {
+            let run = unsafe { core::mem::transmute::<usize, extern "C" fn()>(run) };
+            run();
+        }
+    }
+}
 
 /// Set in the identifier of a timer of this module.
 const TAG: usize = 1 << 62;
+/// Set in it too for a timer on processor time: `timer_settime` reads the
+/// clock of the timer before it takes the lock. The rest of the identifier is
+/// the address of the timer.
+const ON_CPU: usize = 1 << 61;
+const ADDRESS: usize = !(TAG | ON_CPU);
 const NANOS: u64 = 1_000_000_000;
 
 struct Inner {
@@ -89,7 +132,8 @@ struct Timer {
     /// The clock is a CPU-time clock: `next` is in its nanoseconds.
     cpu: bool,
     event: sigevent,
-    inner: Mutex<Inner>,
+    /// Read and written under the lock of the thread timers alone (`find`).
+    inner: UnsafeCell<Inner>,
     /// The `timer_t` of the place in the service, 0 when the timer has none.
     remote: AtomicUsize,
     /// Counts the settings of the timer: an expiry counted under an old one
@@ -133,14 +177,40 @@ fn now(clock: clockid_t) -> u64 {
         .saturating_add(at.tv_nsec.max(0) as u64)
 }
 
-/// The clock `next` of a timer is on.
-fn base(timer: &Timer, inner: &Inner) -> clockid_t {
-    if timer.cpu {
-        timer.clock
-    } else if inner.calendar {
-        CLOCK_REALTIME
-    } else {
-        CLOCK_MONOTONIC
+/// The clocks the helper of a timer may count on, read before the lock of the
+/// timers is taken. A reading a little older than a setting is harmless: the
+/// helper finds its expiry not yet due and sleeps again.
+#[derive(Clone, Copy)]
+struct Clocks {
+    mono: u64,
+    /// CLOCK_REALTIME, for a timer on it.
+    real: u64,
+    /// The timer's own clock, for one on processor time.
+    own: u64,
+}
+
+impl Clocks {
+    fn read(clock: clockid_t, cpu: bool) -> Self {
+        Clocks {
+            mono: now(CLOCK_MONOTONIC),
+            real: if clock == CLOCK_REALTIME {
+                now(CLOCK_REALTIME)
+            } else {
+                0
+            },
+            own: if cpu { now(clock) } else { 0 },
+        }
+    }
+
+    /// The time on the clock `next` of a timer is on.
+    fn at(&self, cpu: bool, calendar: bool) -> u64 {
+        if cpu {
+            self.own
+        } else if calendar {
+            self.real
+        } else {
+            self.mono
+        }
     }
 }
 
@@ -165,66 +235,90 @@ fn valid(at: &timespec) -> bool {
     at.tv_sec >= 0 && (0..NANOS as i64).contains(&(at.tv_nsec as i64))
 }
 
-/// The addresses of the timers that exist (made, not yet freed by their
-/// helper). A child of `fork` has none: the helpers are not in it. `fork`
-/// takes this lock after the one of ITIMERS and before the locks of the timers.
-static REGISTRY: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+/// The thread timers a process may have at once.
+const PLACES: usize = 128;
 
-/// The timer of an identifier of this module, if it is one and exists.
-fn timer_of(id: timer_t) -> Option<&'static Timer> {
+/// The addresses of the timers that exist (made, not yet freed by their
+/// helper), 0 for a free place. Its lock is the one lock of the thread
+/// timers: it guards the table and the state of every timer, so a call finds
+/// a timer, checks it and changes it in one hold. The holder runs in a
+/// section (`lock_in_section`): a handler of a signal may call `timer_gettime`,
+/// `timer_getoverrun` or `timer_settime`. Under it: no allocation (the
+/// allocator's lock is a plain one), no message to a service, no clock read.
+/// A child of `fork` has no timers: the helpers are not in it.
+struct Table([usize; PLACES]);
+
+static TIMERS: Mutex<Table> = Mutex::new(Table([0; PLACES]));
+
+fn timers() -> SectionGuard<'static, Table> {
+    #[cfg(feature = "break-timer-section")]
+    return SectionGuard {
+        guard: TIMERS.lock(),
+        section: None,
+    };
+    #[cfg(not(feature = "break-timer-section"))]
+    crate::sync::section::lock_in_section(&TIMERS)
+}
+
+/// The timer of an identifier of this module and its state, if it is one,
+/// exists and is not deleted. Both live as long as the hold of the lock: the
+/// helper frees a timer after it took it out of the table.
+fn find<'a>(table: &'a mut Table, id: timer_t) -> Option<(&'a Timer, &'a mut Inner)> {
     let id = id as usize;
     if id & TAG == 0 {
         return None;
     }
-    let address = id & !TAG;
-    if !REGISTRY.lock().contains(&address) {
+    let address = id & ADDRESS;
+    if address == 0 || !table.0.contains(&address) {
         return None;
     }
-    Some(unsafe { &*(address as *const Timer) })
+    let timer = unsafe { &*(address as *const Timer) };
+    if timer.gone.load(Ordering::Acquire) {
+        return None;
+    }
+    Some((timer, unsafe { &mut *timer.inner.get() }))
 }
 
-fn unregister(address: usize) {
-    let mut registry = REGISTRY.lock();
-    if let Some(at) = registry.iter().position(|&a| a == address) {
-        registry.swap_remove(at);
+/// Puts a new timer in the table: false when it has no free place.
+fn register(address: usize) -> bool {
+    let mut table = timers();
+    let Some(place) = table.0.iter_mut().find(|place| **place == 0) else {
+        return false;
+    };
+    *place = address;
+    true
+}
+
+fn unregister(table: &mut Table, address: usize) {
+    for place in &mut table.0 {
+        if *place == address {
+            *place = 0;
+        }
     }
 }
 
-/// `fork`, in the parent before the copy: the locks of the timers (ITIMERS,
-/// REGISTRY, each timer's), always in this order, so that no thread of the
-/// parent holds one in the child. The helpers wait on them meanwhile.
+/// `fork`, in the parent before the copy: the lock of ITIMERS, so that no
+/// thread of the parent holds it in the child. The lock of the timers is not
+/// taken: the child makes it anew.
 pub(crate) unsafe fn fork_prepare() {
     unsafe {
         ITIMERS.manual_lock();
-        let registry = REGISTRY.manual_lock();
-        for &address in registry.iter() {
-            (*(address as *const Timer)).inner.manual_lock();
-        }
-    }
-}
-
-unsafe fn fork_release() {
-    unsafe {
-        let registry = &*REGISTRY.as_ptr();
-        for &address in registry.iter() {
-            (*(address as *const Timer)).inner.manual_unlock();
-        }
-        REGISTRY.manual_unlock();
-        ITIMERS.manual_unlock();
     }
 }
 
 /// `fork`, in the parent after the copy.
 pub(crate) unsafe fn fork_parent() {
-    unsafe { fork_release() };
+    unsafe { ITIMERS.manual_unlock() };
 }
 
 /// `fork`, in the child: the timers are not inherited, and the helpers that
-/// kept them are not in the child.
+/// kept them are not in the child. Its only thread writes an empty table and a
+/// free lock.
 pub(crate) unsafe fn fork_child() {
     unsafe {
-        fork_release();
-        REGISTRY.lock().clear();
+        ITIMERS.manual_unlock();
+        TIMERS.as_ptr().write(Table([0; PLACES]));
+        TIMERS.lock.atomic.store(0, Ordering::SeqCst);
     }
 }
 
@@ -239,39 +333,44 @@ fn changed(timer: &Timer) {
 
 /// SIGEV_THREAD: a notice for the `count` expiries just counted and for those
 /// that wait, under the setting `seen`. The helper is the only maker of these
-/// threads. A notice that is still running keeps the expiries, and its end
-/// wakes the helper, so the function never runs beside itself and the notices
-/// stay in order.
+/// threads, and it alone calls this, for its own timer. A notice that is still
+/// running keeps the expiries, and its end wakes the helper, so the function
+/// never runs beside itself and the notices stay in order.
 fn give(timer: &Timer, seen: u32, count: u64) {
-    let mut inner = timer.inner.lock();
-    // A new setting made since the count was taken (it raised the epoch
-    // under the lock) ends the expiry of the old.
-    if timer.epoch.load(Ordering::SeqCst) != seen {
-        return;
-    }
-    let total = inner.coalesced.saturating_add(count);
-    if total == 0 || timer.notices.alive.load(Ordering::Acquire) >= MAX_NOTICES {
-        inner.coalesced = total;
-        return;
-    }
-    let overrun = (total - 1).min(i32::MAX as u64) as c_int;
-    inner.overrun = overrun;
-    inner.coalesced = 0;
-    inner.held = 0;
-    timer.notices.alive.fetch_add(1, Ordering::AcqRel);
-    drop(inner);
+    let overrun = {
+        let _timers = timers();
+        // A new setting made since the count was taken (it raised the epoch
+        // under the lock) ends the expiry of the old.
+        if timer.epoch.load(Ordering::SeqCst) != seen {
+            return;
+        }
+        let inner = unsafe { &mut *timer.inner.get() };
+        let total = inner.coalesced.saturating_add(count);
+        if total == 0 || timer.notices.alive.load(Ordering::Acquire) >= MAX_NOTICES {
+            inner.coalesced = total;
+            return;
+        }
+        let overrun = (total - 1).min(i32::MAX as u64) as c_int;
+        inner.overrun = overrun;
+        inner.coalesced = 0;
+        inner.held = 0;
+        timer.notices.alive.fetch_add(1, Ordering::AcqRel);
+        overrun
+    };
     if unsafe { aio::notify_event_counted(&timer.event, Some(timer.notices.clone())) } {
         return;
     }
     // A refused notice leaves its expiry and its overrun to a later one,
     // unless a new setting ended them meanwhile.
-    let mut inner = timer.inner.lock();
+    let held = now(CLOCK_MONOTONIC).saturating_add(RETRY);
+    let _timers = timers();
     if timer.epoch.load(Ordering::SeqCst) == seen {
+        let inner = unsafe { &mut *timer.inner.get() };
         inner.coalesced = inner
             .coalesced
             .saturating_add(overrun as u64)
             .saturating_add(1);
-        inner.held = now(CLOCK_MONOTONIC).saturating_add(RETRY);
+        inner.held = held;
     }
 }
 
@@ -285,20 +384,19 @@ extern "C" fn helper(arg: *mut c_void) -> *mut c_void {
     loop {
         // Read before the look at the timer: a ring after it ends the wait.
         let rung = timer.notices.bell.load(Ordering::SeqCst);
+        let clocks = Clocks::read(timer.clock, timer.cpu);
         let until = {
-            let mut inner = timer.inner.lock();
+            let mut table = timers();
             if timer.gone.load(Ordering::Acquire) {
-                drop(inner);
-                unregister(arg as usize);
+                unregister(&mut table, arg as usize);
+                drop(table);
+                // No call holds a timer outside the lock: it can go.
                 drop(unsafe { Box::from_raw(arg.cast::<Timer>()) });
                 return ptr::null_mut();
             }
             let seen = timer.epoch.load(Ordering::SeqCst);
-            let at = if inner.armed {
-                now(base(timer, &inner))
-            } else {
-                0
-            };
+            let inner = unsafe { &mut *timer.inner.get() };
+            let at = clocks.at(timer.cpu, inner.calendar);
             // Expiries that wait for a notice, with none running.
             let waiting = inner.coalesced > 0
                 && timer.notices.alive.load(Ordering::Acquire) < MAX_NOTICES;
@@ -319,7 +417,7 @@ extern "C" fn helper(arg: *mut c_void) -> *mut c_void {
                     }
                     1
                 };
-                drop(inner);
+                drop(table);
                 // A new setting made since the count was taken (it raised
                 // the epoch under the lock) ends the expiry of the old: no
                 // notice of the old setting comes after the new one.
@@ -336,8 +434,8 @@ extern "C" fn helper(arg: *mut c_void) -> *mut c_void {
                 }
                 continue;
             }
-            if waiting && now(CLOCK_MONOTONIC) >= inner.held {
-                drop(inner);
+            if waiting && clocks.mono >= inner.held {
+                drop(table);
                 give(timer, seen, 0);
                 continue;
             }
@@ -348,9 +446,9 @@ extern "C" fn helper(arg: *mut c_void) -> *mut c_void {
                 // monotonic clock: look again after a part of the time
                 // that is left.
                 let left = inner.next - at;
-                Some(now(CLOCK_MONOTONIC) + (left / 4).max(1_000_000))
+                Some(clocks.mono + (left / 4).max(1_000_000))
             } else if inner.calendar {
-                Some(now(CLOCK_MONOTONIC) + (inner.next - at).min(LOOK))
+                Some(clocks.mono + (inner.next - at).min(LOOK))
             } else {
                 Some(inner.next)
             };
@@ -392,7 +490,7 @@ pub fn create(clock: clockid_t, event: &sigevent) -> Result<timer_t, Errno> {
         clock,
         cpu,
         event: event.clone(),
-        inner: Mutex::new(Inner {
+        inner: UnsafeCell::new(Inner {
             armed: false,
             calendar: false,
             next: 0,
@@ -406,8 +504,12 @@ pub fn create(clock: clockid_t, event: &sigevent) -> Result<timer_t, Errno> {
         gone: AtomicBool::new(false),
         notices: Arc::new(aio::Notices::default()),
     }));
-    let id = (timer as usize | TAG) as timer_t;
-    REGISTRY.lock().push(timer as usize);
+    let kind = if cpu { ON_CPU } else { 0 };
+    let id = (timer as usize | TAG | kind) as timer_t;
+    if !register(timer as usize) {
+        drop(unsafe { Box::from_raw(timer) });
+        return Err(Errno(crate::header::errno::EAGAIN));
+    }
     // A signal with the number of the timer as its value (the default
     // notice) is a plain signal here.
     if unsafe { (*timer).event.sigev_notify } & 0xFF == SIGEV_SIGNAL {
@@ -428,7 +530,7 @@ pub fn create(clock: clockid_t, event: &sigevent) -> Result<timer_t, Errno> {
         match Sys::timer_create(CLOCK_MONOTONIC, &remote_event) {
             Ok(remote) => unsafe { (*timer).remote.store(remote as usize, Ordering::Release) },
             Err(error) => {
-                unregister(timer as usize);
+                unregister(&mut timers(), timer as usize);
                 drop(unsafe { Box::from_raw(timer) });
                 return Err(error);
             }
@@ -462,7 +564,7 @@ pub fn create(clock: clockid_t, event: &sigevent) -> Result<timer_t, Errno> {
         if remote != 0 {
             let _ = Sys::timer_delete(remote as timer_t);
         }
-        unregister(timer as usize);
+        unregister(&mut timers(), timer as usize);
         drop(unsafe { Box::from_raw(timer) });
         return Err(Errno(crate::header::errno::EAGAIN));
     }
@@ -470,57 +572,137 @@ pub fn create(clock: clockid_t, event: &sigevent) -> Result<timer_t, Errno> {
     Ok(id)
 }
 
-fn remaining(timer: &Timer, inner: &Inner) -> itimerspec {
-    let at = now(base(timer, inner));
-    let quiet = timer.event.sigev_notify == SIGEV_NONE;
-    itimerspec {
-        it_interval: to_timespec(inner.interval),
-        it_value: to_timespec(time_left(inner.armed, inner.next, inner.interval, at, quiet)),
+/// What a call copies of a timer in its hold. The time left is worked out from
+/// it and a clock read after the hold, so the reading is never older than the
+/// state: an older one would show a periodic timer, which its helper moved on
+/// meanwhile, with more than its interval left.
+struct Shown {
+    clock: clockid_t,
+    cpu: bool,
+    armed: bool,
+    calendar: bool,
+    quiet: bool,
+    next: u64,
+    interval: u64,
+}
+
+impl Shown {
+    fn copy(timer: &Timer, inner: &Inner) -> Self {
+        Shown {
+            clock: timer.clock,
+            cpu: timer.cpu,
+            armed: inner.armed,
+            calendar: inner.calendar,
+            quiet: timer.event.sigev_notify == SIGEV_NONE,
+            next: inner.next,
+            interval: inner.interval,
+        }
+    }
+
+    /// The setting and the time left now. Called with the lock free.
+    fn read(&self) -> itimerspec {
+        let at = now(if self.cpu {
+            self.clock
+        } else if self.calendar {
+            CLOCK_REALTIME
+        } else {
+            CLOCK_MONOTONIC
+        });
+        itimerspec {
+            it_interval: to_timespec(self.interval),
+            it_value: to_timespec(time_left(
+                self.armed,
+                self.next,
+                self.interval,
+                at,
+                self.quiet,
+            )),
+        }
     }
 }
 
+/// The time now on the clock a relative setting of the timer `id` names counts
+/// from, read with the lock free: None for an identifier of no thread timer. A
+/// timer on processor time takes one hold of the lock for its clock, which
+/// never changes.
+fn base_of(id: timer_t) -> Option<u64> {
+    let bits = id as usize;
+    if bits & TAG == 0 {
+        return None;
+    }
+    let clock = if bits & ON_CPU != 0 {
+        find(&mut timers(), id)?.0.clock
+    } else {
+        CLOCK_MONOTONIC
+    };
+    Some(now(clock))
+}
+
 pub fn gettime(id: timer_t) -> Option<itimerspec> {
-    let timer = timer_of(id)?;
-    let inner = timer.inner.lock();
-    Some(remaining(timer, &inner))
+    let shown = {
+        let mut table = timers();
+        let (timer, inner) = find(&mut table, id)?;
+        Shown::copy(timer, inner)
+    };
+    #[cfg(feature = "probe-timer-hold")]
+    probe::held();
+    Some(shown.read())
 }
 
 pub fn getoverrun(id: timer_t) -> Option<c_int> {
-    let timer = timer_of(id)?;
+    let mut table = timers();
+    let (timer, inner) = find(&mut table, id)?;
     let remote = timer.remote.load(Ordering::Acquire);
+    let overrun = inner.overrun;
+    drop(table);
     if remote != 0 {
         // The service counts the overrun of the signal it sends.
         return Some(Sys::timer_getoverrun(remote as timer_t).unwrap_or(0));
     }
-    let overrun = timer.inner.lock().overrun;
     Some(overrun)
 }
 
 pub fn delete(id: timer_t) -> Option<()> {
-    let timer = timer_of(id)?;
-    // The helper looks at `gone` under this lock and frees the timer after
-    // it, so the flag and the wake-up are made while the lock is held; the
-    // timer is not touched after the lock is let go.
-    let inner = timer.inner.lock();
-    let remote = timer.remote.load(Ordering::Acquire);
-    timer.gone.store(true, Ordering::Release);
-    changed(timer);
-    drop(inner);
+    let remote = {
+        let mut table = timers();
+        let (timer, _) = find(&mut table, id)?;
+        // The helper looks at `gone` under this lock and frees the timer
+        // after it, so the flag and the wake-up are made under it.
+        timer.gone.store(true, Ordering::Release);
+        changed(timer);
+        timer.remote.load(Ordering::Acquire)
+    };
+    // A second deletion finds `gone` and answers as for no timer, so the
+    // place in the service is given back once.
     if remote != 0 {
         let _ = Sys::timer_delete(remote as timer_t);
     }
     Some(())
 }
 
-/// The old setting, or the error number for a value that is no good.
-pub fn settime(id: timer_t, flags: c_int, value: &itimerspec) -> Option<Result<itimerspec, Errno>> {
-    let timer = timer_of(id)?;
+/// The old setting when `wanted` (else zero), or the error number for a value
+/// that is no good.
+pub fn settime(
+    id: timer_t,
+    flags: c_int,
+    value: &itimerspec,
+    wanted: bool,
+) -> Option<Result<itimerspec, Errno>> {
+    let base = base_of(id)?;
+    #[cfg(feature = "probe-timer-hold")]
+    probe::held();
+    let mut table = timers();
+    let Some((timer, inner)) = find(&mut table, id) else {
+        // Deleted, perhaps since the clock was read.
+        #[cfg(feature = "break-timer-gone")]
+        return Some(Ok(itimerspec::default()));
+        #[cfg(not(feature = "break-timer-gone"))]
+        return None;
+    };
     if !valid(&value.it_value) || !valid(&value.it_interval) {
         return Some(Err(Errno(EINVAL)));
     }
-    let mut inner = timer.inner.lock();
-    let old = remaining(timer, &inner);
-    let mono = now(if timer.cpu { timer.clock } else { CLOCK_MONOTONIC });
+    let old = wanted.then(|| Shown::copy(timer, inner));
     if value.it_value.tv_sec == 0 && value.it_value.tv_nsec == 0 {
         inner.armed = false;
         inner.coalesced = 0;
@@ -532,7 +714,7 @@ pub fn settime(id: timer_t, flags: c_int, value: &itimerspec) -> Option<Result<i
         inner.next = if absolute {
             given
         } else {
-            mono.saturating_add(given)
+            base.saturating_add(given)
         };
         inner.interval = to_ns(&value.it_interval);
         inner.overrun = 0;
@@ -543,18 +725,14 @@ pub fn settime(id: timer_t, flags: c_int, value: &itimerspec) -> Option<Result<i
     let remote = timer.remote.load(Ordering::Acquire);
     // The epoch rises under the lock: the helper that counted an expiry of
     // the old setting sees it before it gives the notice.
-    timer.epoch.fetch_add(1, Ordering::SeqCst);
-    // Held over the unlock: a deletion by another thread may free the timer
-    // from then on.
-    let notices = timer.notices.clone();
-    drop(inner);
-    notices.ring();
+    changed(timer);
+    drop(table);
     if remote != 0 {
         // A new setting starts a new signal: the service forgets the overrun
         // of the last (a disarming of its place, which never arms).
         let _ = Sys::timer_settime(remote as timer_t, 0, &itimerspec::default(), None);
     }
-    Some(Ok(old))
+    Some(Ok(old.map(|old| old.read()).unwrap_or_default()))
 }
 
 /// The interval timers on processor time, ITIMER_VIRTUAL (1) and ITIMER_PROF
@@ -582,27 +760,28 @@ pub fn interval_timer(which: c_int, set: bool, value_ns: u64, interval_ns: u64) 
             event.sigev_notify = SIGEV_SIGNAL;
             event.sigev_signo = if which == 1 { 26 } else { 27 };
             let id = create(CLOCK_PROCESS_CPUTIME_ID, &event)? as usize;
-            table[index] = (me, id & !TAG);
-            (id & !TAG) as *const Timer
+            table[index] = (me, id & ADDRESS);
+            (id & ADDRESS) as *const Timer
         }
     };
     drop(table);
-    let timer = unsafe { &*timer };
-    let before = {
-        let inner = timer.inner.lock();
-        remaining(timer, &inner)
-    };
-    if set {
+    let id = (timer as usize | TAG | ON_CPU) as timer_t;
+    let before = if set {
         let value = itimerspec {
             it_interval: to_timespec(interval_ns),
             it_value: to_timespec(value_ns),
         };
-        let id = (timer as *const Timer as usize | TAG) as timer_t;
-        settime(id, 0, &value);
+        let before = settime(id, 0, &value, true).and_then(Result::ok);
         if value_ns == 0 {
             // A zero setting takes the timer off, interval and all.
-            timer.inner.lock().interval = 0;
+            if let Some((_, inner)) = find(&mut timers(), id) {
+                inner.interval = 0;
+            }
         }
-    }
+        before
+    } else {
+        gettime(id)
+    };
+    let before = before.unwrap_or_default();
     Ok([to_ns(&before.it_value), to_ns(&before.it_interval)])
 }

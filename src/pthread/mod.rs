@@ -886,7 +886,7 @@ struct TableGuard {
     // Drops before the section.
     guard: crate::sync::MutexGuard<'static, ThreadTable>,
     #[cfg(stafeto)]
-    _section: crate::platform::sys::Section,
+    _section: Option<crate::platform::sys::Section>,
 }
 
 impl core::ops::Deref for TableGuard {
@@ -902,23 +902,6 @@ impl core::ops::DerefMut for TableGuard {
     }
 }
 
-/// Waits until the table of threads is free, and leaves it untaken: the
-/// caller takes it with `try_lock` in its next turn, inside its section.
-/// The word goes from LOCKED to WAITING, so the holder's unlock wakes it.
-#[cfg(stafeto)]
-fn wait_for_table() {
-    use crate::sync::mutex::{LOCKED, WAITING};
-    let word = &OS_TID_TO_PTHREAD.lock.atomic;
-    loop {
-        match word.compare_exchange(LOCKED, WAITING, Ordering::SeqCst, Ordering::SeqCst) {
-            Ok(_) | Err(WAITING) => {
-                crate::sync::futex_wait(word, WAITING, None);
-            }
-            Err(_) => return,
-        }
-    }
-}
-
 /// The lock word of the table of threads (0 free, 1 locked, 2 locked with
 /// waiters), for the probes of the process tests.
 #[cfg(stafeto)]
@@ -928,22 +911,13 @@ pub extern "C" fn stafeto_probe_thread_table_word() -> i32 {
 }
 
 fn thread_table() -> TableGuard {
-    // stafeto: a thread waits for the table outside the section. fork holds
-    // the table across the stop of the other threads (`fork_lock`), and the
-    // stop waits for every thread in a section to leave it: a waiter inside
-    // its section would wait for the stopper, which waits for it (#979).
-    // Outside the section, the wait counts as stopped.
     #[cfg(stafeto)]
-    loop {
-        let section = crate::platform::sys::Section::enter();
-        if let Some(guard) = OS_TID_TO_PTHREAD.try_lock() {
-            return TableGuard {
-                guard,
-                _section: section,
-            };
+    {
+        let taken = crate::sync::section::lock_in_section(&OS_TID_TO_PTHREAD);
+        TableGuard {
+            guard: taken.guard,
+            _section: taken.section,
         }
-        drop(section);
-        wait_for_table();
     }
     #[cfg(not(stafeto))]
     TableGuard {
@@ -956,17 +930,10 @@ fn thread_table() -> TableGuard {
 /// is the forking one, the table keeps that thread alone.
 #[cfg(stafeto)]
 pub(crate) fn fork_lock() {
-    // The section ends in `fork_unlock_parent` or `fork_unlock_child`; the
-    // wait for the table is outside it, as in `thread_table`.
-    loop {
-        let section = crate::platform::sys::Section::enter();
-        if unsafe { OS_TID_TO_PTHREAD.manual_try_lock() }.is_ok() {
-            core::mem::forget(section);
-            return;
-        }
-        drop(section);
-        wait_for_table();
-    }
+    // The lock and its section end in `fork_unlock_parent` or
+    // `fork_unlock_child`.
+    let taken = crate::sync::section::lock_in_section(&OS_TID_TO_PTHREAD);
+    core::mem::forget(taken);
 }
 #[cfg(stafeto)]
 pub(crate) fn fork_unlock_parent() {

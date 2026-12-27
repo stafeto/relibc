@@ -8,6 +8,8 @@ pub mod mutex;
 pub mod once;
 pub mod pthread_mutex;
 pub mod rwlock;
+#[cfg(stafeto)]
+pub(crate) mod section;
 pub mod semaphore;
 pub mod waitval;
 
