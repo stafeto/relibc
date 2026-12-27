@@ -68,17 +68,26 @@ use crate::{
 /// timers, and `stafeto_probe_timer_hold` has the next `timer_settime` or
 /// `timer_gettime` on one run a function with that lock free:
 /// `timer_settime` between reading its clock and its hold, `timer_gettime`
-/// between its hold and reading the clock.
+/// between its hold and reading the clock. `stafeto_probe_itimer_hold` has the
+/// next setting by `setitimer` on processor time run a function after its
+/// `timer_settime`.
 #[cfg(feature = "probe-timer-hold")]
 mod probe {
     use core::sync::atomic::{AtomicUsize, Ordering};
 
     static HOLD: AtomicUsize = AtomicUsize::new(0);
+    static ITIMER_HOLD: AtomicUsize = AtomicUsize::new(0);
 
     /// cbindgen:ignore
     #[unsafe(no_mangle)]
     pub extern "C" fn stafeto_probe_timer_hold(run: extern "C" fn()) {
         HOLD.store(run as usize, Ordering::Release);
+    }
+
+    /// cbindgen:ignore
+    #[unsafe(no_mangle)]
+    pub extern "C" fn stafeto_probe_itimer_hold(run: extern "C" fn()) {
+        ITIMER_HOLD.store(run as usize, Ordering::Release);
     }
 
     /// cbindgen:ignore
@@ -89,7 +98,15 @@ mod probe {
     }
 
     pub(super) fn held() {
-        let run = HOLD.swap(0, Ordering::AcqRel);
+        run_once(&HOLD);
+    }
+
+    pub(super) fn itimer_held() {
+        run_once(&ITIMER_HOLD);
+    }
+
+    fn run_once(hold: &AtomicUsize) {
+        let run = hold.swap(0, Ordering::AcqRel);
         if run != 0 {
             let run = unsafe { core::mem::transmute::<usize, extern "C" fn()>(run) };
             run();
@@ -705,6 +722,8 @@ pub fn settime(
     let old = wanted.then(|| Shown::copy(timer, inner));
     if value.it_value.tv_sec == 0 && value.it_value.tv_nsec == 0 {
         inner.armed = false;
+        // A disarmed timer has no interval, whatever the call gave.
+        inner.interval = 0;
         inner.coalesced = 0;
         inner.held = 0;
     } else {
@@ -772,12 +791,8 @@ pub fn interval_timer(which: c_int, set: bool, value_ns: u64, interval_ns: u64) 
             it_value: to_timespec(value_ns),
         };
         let before = settime(id, 0, &value, true).and_then(Result::ok);
-        if value_ns == 0 {
-            // A zero setting takes the timer off, interval and all.
-            if let Some((_, inner)) = find(&mut timers(), id) {
-                inner.interval = 0;
-            }
-        }
+        #[cfg(feature = "probe-timer-hold")]
+        probe::itimer_held();
         before
     } else {
         gettime(id)
