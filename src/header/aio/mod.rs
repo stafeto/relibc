@@ -191,7 +191,7 @@ fn state_of(cb: *const aiocb) -> &'static AtomicI32 {
 /// Tells of the end as a sigevent asks: a signal to the process, or the
 /// function of SIGEV_THREAD run in a thread of its own.
 pub(crate) unsafe fn notify_event(event: &sigevent) {
-    unsafe { notify_event_counted(event, None) };
+    let _ = unsafe { notify_event_counted(event, None) };
 }
 
 /// The key whose destructor lowers the count of live notices of a timer
@@ -220,11 +220,12 @@ fn notice_key() -> u64 {
 
 /// `notify_event` for a timer: `flight` counts the threads of its notices
 /// that have not ended (the caller raised it for this one; the thread's end,
-/// or a refused creation, lowers it).
+/// or a refused creation, lowers it). False when the thread of the function
+/// was refused: the notice was not given.
 pub(crate) unsafe fn notify_event_counted(
     event: &sigevent,
     flight: Option<alloc::sync::Arc<AtomicU32>>,
-) {
+) -> bool {
     if event.sigev_notify == SIGEV_SIGNAL && event.sigev_signo != 0 {
         sigqueue(getpid(), event.sigev_signo, event.sigev_value);
     }
@@ -276,8 +277,10 @@ pub(crate) unsafe fn notify_event_counted(
             if let Some(flight) = &call.2 {
                 flight.fetch_sub(1, Ordering::AcqRel);
             }
+            return false;
         }
     }
+    true
 }
 
 /// Publishes the end of a request: the value, then the error, which tells a

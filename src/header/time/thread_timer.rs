@@ -288,10 +288,22 @@ extern "C" fn helper(arg: *mut c_void) -> *mut c_void {
                                 as c_int;
                             inner.coalesced = 0;
                             timer.notices.fetch_add(1, Ordering::AcqRel);
+                            let overrun = inner.overrun;
                             drop(inner);
-                            unsafe {
+                            let given = unsafe {
                                 aio::notify_event_counted(&timer.event, Some(timer.notices.clone()))
                             };
+                            // A refused notice leaves its expiry and its overrun to the
+                            // next one, unless a new setting ended them meanwhile.
+                            if !given {
+                                let mut inner = timer.inner.lock();
+                                if timer.epoch.load(Ordering::SeqCst) == seen {
+                                    inner.coalesced = inner
+                                        .coalesced
+                                        .saturating_add(overrun as u64)
+                                        .saturating_add(1);
+                                }
+                            }
                         }
                     } else {
                         unsafe { aio::notify_event(&timer.event) };
