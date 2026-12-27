@@ -29,6 +29,7 @@ use crate::platform::sys::timer_fire;
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::{
     mem::MaybeUninit,
+    ops::Deref,
     ptr,
     sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
 };
@@ -56,8 +57,32 @@ use crate::{
         Pal, Sys,
         types::{c_int, c_void, clockid_t, pthread_attr_t, pthread_t, timer_t},
     },
-    sync::{Mutex, futex_wait},
+    sync::{Mutex, MutexGuard, futex_wait},
 };
+
+/// For stafeto's probes: a function the next `timer_settime` on a timer of
+/// this module runs after it has found the timer and before it locks it. No
+/// shipped library has it.
+#[cfg(feature = "probe-timer-hold")]
+mod probe {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    static HOLD: AtomicUsize = AtomicUsize::new(0);
+
+    /// cbindgen:ignore
+    #[unsafe(no_mangle)]
+    pub extern "C" fn stafeto_probe_timer_hold(run: extern "C" fn()) {
+        HOLD.store(run as usize, Ordering::Release);
+    }
+
+    pub(super) fn held() {
+        let run = HOLD.swap(0, Ordering::AcqRel);
+        if run != 0 {
+            let run = unsafe { core::mem::transmute::<usize, extern "C" fn()>(run) };
+            run();
+        }
+    }
+}
 
 /// Set in the identifier of a timer of this module.
 const TAG: usize = 1 << 62;
@@ -104,6 +129,9 @@ struct Timer {
     /// `MAX_NOTICES` are alive the expiries are coalesced into the overrun
     /// of the next notice.
     notices: Arc<aio::Notices>,
+    /// The calls in progress on the timer: the helper frees it when there is
+    /// none. Only the helper frees, since a caller may be a signal handler.
+    users: AtomicU32,
 }
 
 /// The notice threads of one timer that may be alive together.
@@ -165,22 +193,54 @@ fn valid(at: &timespec) -> bool {
     at.tv_sec >= 0 && (0..NANOS as i64).contains(&(at.tv_nsec as i64))
 }
 
+/// A call in progress on a timer. Its drop is the call's last touch of the
+/// timer, so it is declared before the guard of the timer's lock.
+struct Use(&'static Timer);
+
+impl Deref for Use {
+    type Target = Timer;
+    fn deref(&self) -> &Timer {
+        self.0
+    }
+}
+
+impl Drop for Use {
+    fn drop(&mut self) {
+        self.0.users.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// The lock of a timer that is not deleted.
+fn lock_live(timer: &Timer) -> Option<MutexGuard<'_, Inner>> {
+    let inner = timer.inner.lock();
+    #[cfg(feature = "break-timer-gone")]
+    return Some(inner);
+    #[cfg(not(feature = "break-timer-gone"))]
+    (!timer.gone.load(Ordering::Acquire)).then_some(inner)
+}
+
 /// The addresses of the timers that exist (made, not yet freed by their
 /// helper). A child of `fork` has none: the helpers are not in it. `fork`
 /// takes this lock after the one of ITIMERS and before the locks of the timers.
 static REGISTRY: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
-/// The timer of an identifier of this module, if it is one and exists.
-fn timer_of(id: timer_t) -> Option<&'static Timer> {
+/// The timer of an identifier of this module, if it is one and exists. It
+/// stays until the returned value goes, whatever another thread does; a
+/// deleted one says `gone` under its lock.
+fn timer_of(id: timer_t) -> Option<Use> {
     let id = id as usize;
     if id & TAG == 0 {
         return None;
     }
     let address = id & !TAG;
-    if !REGISTRY.lock().contains(&address) {
+    let registry = REGISTRY.lock();
+    if !registry.contains(&address) {
         return None;
     }
-    Some(unsafe { &*(address as *const Timer) })
+    // The helper takes this lock to unregister before it looks at `users`.
+    let timer = unsafe { &*(address as *const Timer) };
+    timer.users.fetch_add(1, Ordering::Relaxed);
+    Some(Use(timer))
 }
 
 fn unregister(address: usize) {
@@ -294,6 +354,12 @@ extern "C" fn helper(arg: *mut c_void) -> *mut c_void {
             if timer.gone.load(Ordering::Acquire) {
                 drop(inner);
                 unregister(arg as usize);
+                // Nobody gets a new use of an unregistered timer.
+                #[cfg(not(feature = "break-timer-users"))]
+                while timer.users.load(Ordering::Acquire) != 0 {
+                    let look = to_timespec(now(CLOCK_MONOTONIC) + 1_000_000);
+                    futex_wait(&timer.users, timer.users.load(Ordering::Acquire), Some(&look));
+                }
                 drop(unsafe { Box::from_raw(arg.cast::<Timer>()) });
                 return ptr::null_mut();
             }
@@ -409,6 +475,7 @@ pub fn create(clock: clockid_t, event: &sigevent) -> Result<timer_t, Errno> {
         epoch: AtomicU32::new(0),
         gone: AtomicBool::new(false),
         notices: Arc::new(aio::Notices::default()),
+        users: AtomicU32::new(0),
     }));
     let id = (timer as usize | TAG) as timer_t;
     REGISTRY.lock().push(timer as usize);
@@ -485,30 +552,30 @@ fn remaining(timer: &Timer, inner: &Inner) -> itimerspec {
 
 pub fn gettime(id: timer_t) -> Option<itimerspec> {
     let timer = timer_of(id)?;
-    let inner = timer.inner.lock();
-    Some(remaining(timer, &inner))
+    let inner = lock_live(&timer)?;
+    Some(remaining(&timer, &inner))
 }
 
 pub fn getoverrun(id: timer_t) -> Option<c_int> {
     let timer = timer_of(id)?;
+    let inner = lock_live(&timer)?;
     let remote = timer.remote.load(Ordering::Acquire);
     if remote != 0 {
+        drop(inner);
         // The service counts the overrun of the signal it sends.
         return Some(Sys::timer_getoverrun(remote as timer_t).unwrap_or(0));
     }
-    let overrun = timer.inner.lock().overrun;
-    Some(overrun)
+    Some(inner.overrun)
 }
 
 pub fn delete(id: timer_t) -> Option<()> {
     let timer = timer_of(id)?;
-    // The helper looks at `gone` under this lock and frees the timer after
-    // it, so the flag and the wake-up are made while the lock is held; the
-    // timer is not touched after the lock is let go.
-    let inner = timer.inner.lock();
+    // A second deletion finds `gone` under the lock and answers as for no
+    // timer, so the place in the service is given back once.
+    let inner = lock_live(&timer)?;
     let remote = timer.remote.load(Ordering::Acquire);
     timer.gone.store(true, Ordering::Release);
-    changed(timer);
+    changed(&timer);
     drop(inner);
     if remote != 0 {
         let _ = Sys::timer_delete(remote as timer_t);
@@ -522,8 +589,10 @@ pub fn settime(id: timer_t, flags: c_int, value: &itimerspec) -> Option<Result<i
     if !valid(&value.it_value) || !valid(&value.it_interval) {
         return Some(Err(Errno(EINVAL)));
     }
-    let mut inner = timer.inner.lock();
-    let old = remaining(timer, &inner);
+    #[cfg(feature = "probe-timer-hold")]
+    probe::held();
+    let mut inner = lock_live(&timer)?;
+    let old = remaining(&timer, &inner);
     let mono = now(if timer.cpu { timer.clock } else { CLOCK_MONOTONIC });
     if value.it_value.tv_sec == 0 && value.it_value.tv_nsec == 0 {
         inner.armed = false;
@@ -548,11 +617,8 @@ pub fn settime(id: timer_t, flags: c_int, value: &itimerspec) -> Option<Result<i
     // The epoch rises under the lock: the helper that counted an expiry of
     // the old setting sees it before it gives the notice.
     timer.epoch.fetch_add(1, Ordering::SeqCst);
-    // Held over the unlock: a deletion by another thread may free the timer
-    // from then on.
-    let notices = timer.notices.clone();
     drop(inner);
-    notices.ring();
+    timer.notices.ring();
     if remote != 0 {
         // A new setting starts a new signal: the service forgets the overrun
         // of the last (a disarming of its place, which never arms).
