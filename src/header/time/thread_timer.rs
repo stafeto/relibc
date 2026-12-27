@@ -79,8 +79,8 @@ struct Inner {
     /// soon as none is running.
     coalesced: u64,
     /// The time (ns, CLOCK_MONOTONIC) before which the helper does not try
-    /// `coalesced` again after a refusal; `u64::MAX`: the next expiry of a
-    /// periodic timer does.
+    /// `coalesced` again after a refusal. An expiry of a periodic timer that
+    /// comes first takes them with it.
     held: u64,
 }
 
@@ -109,8 +109,8 @@ struct Timer {
 /// The notice threads of one timer that may be alive together.
 const MAX_NOTICES: u32 = 1;
 
-/// How long the helper of a timer that fires once waits after a refused
-/// notice thread before it asks again (ns).
+/// How long the helper of a timer waits after a refused notice thread before
+/// it asks again (ns).
 const RETRY: u64 = 10_000_000;
 
 unsafe impl Send for Timer {}
@@ -271,11 +271,7 @@ fn give(timer: &Timer, seen: u32, count: u64) {
             .coalesced
             .saturating_add(overrun as u64)
             .saturating_add(1);
-        inner.held = if inner.interval > 0 {
-            u64::MAX
-        } else {
-            now(CLOCK_MONOTONIC).saturating_add(RETRY)
-        };
+        inner.held = now(CLOCK_MONOTONIC).saturating_add(RETRY);
     }
 }
 
@@ -340,7 +336,7 @@ extern "C" fn helper(arg: *mut c_void) -> *mut c_void {
                 }
                 continue;
             }
-            if waiting && inner.held != u64::MAX && now(CLOCK_MONOTONIC) >= inner.held {
+            if waiting && now(CLOCK_MONOTONIC) >= inner.held {
                 drop(inner);
                 give(timer, seen, 0);
                 continue;
@@ -358,7 +354,7 @@ extern "C" fn helper(arg: *mut c_void) -> *mut c_void {
             } else {
                 Some(inner.next)
             };
-            if waiting && inner.held != u64::MAX {
+            if waiting {
                 Some(until.map_or(inner.held, |until| until.min(inner.held)))
             } else {
                 until
