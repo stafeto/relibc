@@ -318,6 +318,8 @@ pub unsafe extern "C" fn mq_setattr(
 /// What the thread that waits for a queue's notification keeps.
 struct Watch {
     mqdes: mqd_t,
+    /// The number the pipe service gave the registration.
+    number: u64,
     notify: c_int,
     signo: c_int,
     value: sigval,
@@ -370,17 +372,19 @@ extern "C" fn watcher(arg: *mut core::ffi::c_void) -> *mut core::ffi::c_void {
     let answer = ipc::ipc_fd(
         watch.mqdes,
         ipc::op::MQ_NOTIFY_WAIT,
-        &[0],
+        &[0, watch.number],
         ipc::NO_CRED,
         &[],
         &mut out,
         ipc::NO_DEADLINE,
     );
     WATCHES.fetch_sub(1, Ordering::Relaxed);
-    registered_here(watch.mqdes, false);
     // 1: a message came to the empty queue; the wait of another end (the
-    // registration was removed, the queue closed) sends nothing.
+    // registration was removed, the queue closed) sends nothing. Whoever
+    // removed the registration forgot it, and the descriptor may have the
+    // next one already.
     if matches!(answer, Ok(reply) if reply.words[0] == 1) {
+        registered_here(watch.mqdes, false);
         if watch.notify == SIGEV_SIGNAL && watch.signo != 0 {
             sigqueue(watch.process, watch.signo, watch.value);
         } else if watch.notify == SIGEV_THREAD
@@ -415,12 +419,14 @@ pub unsafe extern "C" fn mq_notify(mqdes: mqd_t, notification: *const sigevent) 
     if event.sigev_notify == SIGEV_SIGNAL && !(0..=31).contains(&event.sigev_signo) {
         return fail(EINVAL);
     }
-    if let Err(errno) = ipc::ipc_fd(mqdes, ipc::op::MQ_NOTIFY, &[0, 1], ipc::NO_CRED, &[], &mut out, ipc::NO_DEADLINE) {
-        return fail(errno);
-    }
+    let number = match ipc::ipc_fd(mqdes, ipc::op::MQ_NOTIFY, &[0, 1], ipc::NO_CRED, &[], &mut out, ipc::NO_DEADLINE) {
+        Ok(reply) => reply.words[0],
+        Err(errno) => return fail(errno),
+    };
     registered_here(mqdes, true);
     let watch = Box::into_raw(Box::new(Watch {
         mqdes,
+        number,
         notify: event.sigev_notify,
         signo: event.sigev_signo,
         value: event.sigev_value,
