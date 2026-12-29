@@ -294,17 +294,11 @@ impl Read for FILE {
             return Ok(unget_read_size);
         }
         if matches!(self.read_buf, Buffer::Unbuffered(_)) && self.read_pos == self.read_size && !out.is_empty() {
-            return match self.file.read(out) {
-                Ok(0) => {
-                    self.flags |= F_EOF;
-                    Ok(0)
-                }
-                Err(err) => {
-                    self.flags |= F_ERR;
-                    Err(err)
-                }
-                read => read,
-            };
+            if self.flags & F_EOF != 0 {
+                return Ok(0);
+            }
+            let read = self.file.read(out);
+            return self.noted(read);
         }
 
         let len = {
@@ -319,28 +313,46 @@ impl Read for FILE {
     }
 }
 
+impl FILE {
+    /// Sets the indicators by what a read of the file gave.
+    fn noted(&mut self, read: io::Result<usize>) -> io::Result<usize> {
+        match read {
+            Ok(0) => self.flags |= F_EOF,
+            Err(_) => self.flags |= F_ERR,
+            Ok(_) => {}
+        }
+        read
+    }
+}
+
+/// A byte pushed back comes first, by itself. While the end-of-file indicator
+/// is set nothing more is asked of the file (POSIX, `fgetc()`).
 impl BufRead for FILE {
     fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        if let Some(last) = self.unget.len().checked_sub(1) {
+            return Ok(&self.unget[last..]);
+        }
         if let Some(vec) = self.read_buf.need_init() {
             *vec = vec![0; BUFSIZ_USIZE];
         }
         if self.read_pos == self.read_size {
-            self.read_size = match self.file.read(&mut self.read_buf) {
-                Ok(0) => {
-                    self.flags |= F_EOF;
-                    0
-                }
-                Ok(n) => n,
-                Err(err) => {
-                    self.flags |= F_ERR;
-                    return Err(err);
-                }
-            };
+            self.read_size = 0;
             self.read_pos = 0;
+            if self.flags & F_EOF != 0 {
+                return Ok(&[]);
+            }
+            let read = self.file.read(&mut self.read_buf);
+            self.read_size = self.noted(read)?;
         }
         Ok(&self.read_buf[self.read_pos..self.read_size])
     }
     fn consume(&mut self, i: usize) {
+        if !self.unget.is_empty() {
+            if i > 0 {
+                self.unget.pop();
+            }
+            return;
+        }
         self.read_pos = (self.read_pos + i).min(self.read_size);
     }
 }
@@ -730,15 +742,6 @@ pub unsafe extern "C" fn fgets(
     let max = usize::try_from(max).expect("max should be positive");
     let mut left = max.saturating_sub(1); // Make space for the terminating NUL-byte
     let mut wrote = false;
-
-    if left >= 1 {
-        let unget_read_size = cmp::min(left, stream.unget.len());
-        for _ in 0..unget_read_size {
-            unsafe { *out = stream.unget.pop().unwrap() as c_char };
-            out = unsafe { out.add(1) };
-        }
-        left -= unget_read_size;
-    }
 
     loop {
         if left == 0 {
@@ -1727,8 +1730,12 @@ pub unsafe extern "C" fn ungetc(c: c_int, stream: *mut FILE) -> c_int {
         return -1;
     }
 
+    if c == EOF {
+        return EOF;
+    }
     stream.unget.push(c as u8);
-    c
+    stream.flags &= !F_EOF;
+    c_int::from(c as u8)
 }
 
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/vfprintf.html>.
