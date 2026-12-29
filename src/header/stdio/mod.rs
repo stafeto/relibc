@@ -1988,19 +1988,22 @@ pub unsafe fn flush_io_streams() {
 /// Flushes a stream for the last time and keeps its lock.
 fn flush_final(stream: *mut FILE) {
     let stream = unsafe { &mut *stream };
-    // A stream with nothing to write is left alone, read without its lock: a
-    // thread that waits in a read of a stream for reading and writing holds
-    // the lock and does not hold the exit. (A write that lands now is lost,
-    // as one after the exit would be; a stream with something in its buffer is
-    // locked, so no line of it is torn.)
-    if stream.flags & constants::F_NOWR != 0
-        || (stream.writer.pending() == 0 && stream.gather.is_null())
-    {
+    // A stream for reading alone, or one with no buffer, holds nothing back.
+    if stream.flags & constants::F_NOWR != 0 || matches!(stream.writer, FileInnerWriter::Unbuffered(_)) && stream.gather.is_null() {
         let _ = stream.flush();
         return;
     }
+    // The lock is taken also when the buffer looks empty: a thread inside a line may just have sent a
+    // full buffer out, and goes on to fill the next one, which nobody would send. A stream for reading
+    // and writing is the exception while another thread has its lock and nothing waits in the buffer:
+    // that thread may wait in a read, and does not hold the exit.
+    let empty = stream.writer.pending() == 0 && stream.gather.is_null();
+    if !empty || stream.flags & constants::F_NORD != 0 {
+        unsafe { flockfile(stream) };
+    } else if unsafe { ftrylockfile(stream) } != 0 {
+        return;
+    }
     // The lock stays: nothing writes to the stream after this.
-    unsafe { flockfile(stream) };
     let _ = stream.flush();
     let _ = stream.sync_memory();
 }
