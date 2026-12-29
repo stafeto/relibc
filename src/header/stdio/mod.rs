@@ -1993,19 +1993,42 @@ fn flush_final(stream: *mut FILE) {
         let _ = stream.flush();
         return;
     }
-    // The lock is taken also when the buffer looks empty: a thread inside a line may just have sent a
-    // full buffer out, and goes on to fill the next one, which nobody would send. A stream for reading
-    // and writing is the exception while another thread has its lock and nothing waits in the buffer:
-    // that thread may wait in a read, and does not hold the exit.
-    let empty = stream.writer.pending() == 0 && stream.gather.is_null();
-    if !empty || stream.flags & constants::F_NORD != 0 {
+    // A stream whose buffer looks empty owes nothing, and yet a thread inside a line may just have sent
+    // a full buffer out and go on to fill the next one, which nobody would send. So exit waits a while
+    // for its lock. Not for ever: the holder may wait in a write with nothing buffered, or have been
+    // cancelled in one. A stream for reading and writing is not waited for at all: its holder may wait
+    // in a read.
+    if stream.writer.pending() != 0 || !stream.gather.is_null() {
         unsafe { flockfile(stream) };
-    } else if unsafe { ftrylockfile(stream) } != 0 {
+    } else if !lock_for_exit(stream, stream.flags & constants::F_NORD != 0) {
         return;
     }
     // The lock stays: nothing writes to the stream after this.
     let _ = stream.flush();
     let _ = stream.sync_memory();
+}
+
+/// The pauses of a millisecond that exit still makes for the locks of streams with nothing buffered:
+/// two seconds for all of them together.
+static EXIT_PAUSES: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(2000);
+
+/// Whether the lock came: at once, or with `wait` within the pauses that are left.
+fn lock_for_exit(stream: *mut FILE, wait: bool) -> bool {
+    loop {
+        if unsafe { ftrylockfile(stream) } == 0 {
+            return true;
+        }
+        let left = EXIT_PAUSES.load(Ordering::Relaxed);
+        if !wait || left == 0 {
+            return false;
+        }
+        EXIT_PAUSES.store(left - 1, Ordering::Relaxed);
+        let pause = crate::header::bits_timespec::timespec {
+            tv_sec: 0,
+            tv_nsec: 1_000_000,
+        };
+        let _ = unsafe { Sys::nanosleep(&pause, ptr::null_mut()) };
+    }
 }
 
 /// The function that flushes the streams of `OPEN_STREAMS`, set by `track`.
