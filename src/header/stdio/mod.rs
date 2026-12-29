@@ -468,8 +468,10 @@ impl FILE {
         }
     }
 
+    /// A byte to be read again: the stream is not at its end any more.
     pub(crate) fn push_unget(&mut self, byte: u8) {
         self.unget.push(byte);
+        self.flags &= !F_EOF;
     }
 
     pub fn purge(&mut self) {
@@ -741,7 +743,8 @@ pub unsafe extern "C" fn fgets(
     let mut out = original;
     let max = usize::try_from(max).expect("max should be positive");
     let mut left = max.saturating_sub(1); // Make space for the terminating NUL-byte
-    let mut wrote = false;
+    // An array of one byte has room for the empty string alone.
+    let mut wrote = max == 1;
 
     loop {
         if left == 0 {
@@ -777,7 +780,8 @@ pub unsafe extern "C" fn fgets(
         }
     }
 
-    if max >= 1 {
+    // At the end of the file with nothing read the array stays as it was.
+    if wrote {
         // Write the NUL byte
         unsafe { *out = 0 };
     }
@@ -948,6 +952,11 @@ pub unsafe extern "C" fn freopen(
             };
         }
         flags &= !(fcntl::O_CREAT | fcntl::O_EXCL | fcntl::O_CLOEXEC);
+        // The file is where the program read to, short of what the buffer held.
+        let unread = stream.read_size - stream.read_pos;
+        if unread != 0 {
+            let _ = lseek(*stream.file, -(unread as off_t), SEEK_CUR);
+        }
         if unsafe { fcntl::fcntl(*stream.file, fcntl::F_SETFL, flags as c_ulonglong) } < 0 {
             unsafe { funlockfile(stream) };
             unsafe { fclose(stream) };
@@ -981,6 +990,11 @@ pub unsafe extern "C" fn freopen(
         stream.flags = (stream.flags & constants::F_PERM) | new.flags;
         unsafe { fclose(new) };
     }
+    // Nothing of the input before stays, and neither do the indicators.
+    stream.read_pos = 0;
+    stream.read_size = 0;
+    stream.unget.clear();
+    stream.flags &= !(F_EOF | F_ERR);
     stream.orientation = 0;
     unsafe { funlockfile(stream) };
     stream
@@ -1733,8 +1747,7 @@ pub unsafe extern "C" fn ungetc(c: c_int, stream: *mut FILE) -> c_int {
     if c == EOF {
         return EOF;
     }
-    stream.unget.push(c as u8);
-    stream.flags &= !F_EOF;
+    stream.push_unget(c as u8);
     c_int::from(c as u8)
 }
 
