@@ -2018,6 +2018,11 @@ fn lock_for_exit(stream: *mut FILE, wait: bool) -> bool {
         if unsafe { ftrylockfile(stream) } == 0 {
             return true;
         }
+        // The holder went on with its line: what it left in the buffer is owed.
+        if wait && unsafe { (*stream).writer.pending() } != 0 {
+            unsafe { flockfile(stream) };
+            return true;
+        }
         let left = EXIT_PAUSES.load(Ordering::Relaxed);
         if !wait || left == 0 {
             return false;

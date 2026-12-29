@@ -441,6 +441,10 @@ pub unsafe extern "C" fn exit(status: c_int) -> ! {
 
     unsafe { ld_so::fini() };
 
+    // No request of cancellation takes this thread from here on: it would die
+    // with the locks of the streams, and the next exit would wait for them.
+    #[cfg(stafeto)]
+    let _ = crate::platform::sys::set_cancel_state(crate::header::pthread::PTHREAD_CANCEL_DISABLE);
     // The streams are flushed and locked first: a thread that a request of
     // cancellation reaches inside a write would die with the lock of its
     // stream, and the flush would wait for it for good.
