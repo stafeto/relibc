@@ -704,7 +704,9 @@ pub fn settime(
     }
     let old = wanted.then(|| Shown::copy(timer, inner));
     if value.it_value.tv_sec == 0 && value.it_value.tv_nsec == 0 {
+        // The interval goes with the setting, under the one hold of the lock.
         inner.armed = false;
+        inner.interval = 0;
         inner.coalesced = 0;
         inner.held = 0;
     } else {
@@ -771,14 +773,7 @@ pub fn interval_timer(which: c_int, set: bool, value_ns: u64, interval_ns: u64) 
             it_interval: to_timespec(interval_ns),
             it_value: to_timespec(value_ns),
         };
-        let before = settime(id, 0, &value, true).and_then(Result::ok);
-        if value_ns == 0 {
-            // A zero setting takes the timer off, interval and all.
-            if let Some((_, inner)) = find(&mut timers(), id) {
-                inner.interval = 0;
-            }
-        }
-        before
+        settime(id, 0, &value, true).and_then(Result::ok)
     } else {
         gettime(id)
     };
