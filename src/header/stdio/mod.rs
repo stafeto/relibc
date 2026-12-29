@@ -63,8 +63,9 @@ enum Buffer<'a> {
     Borrowed(&'a mut [u8]),
     /// Owned and maybe initialized
     Owned(Option<Vec<u8>>),
-    /// Specifically disable buffering
-    Unbuffered,
+    /// Specifically disable buffering: one byte, so that a read through the
+    /// buffer takes no more from the file than it gives
+    Unbuffered([u8; 1]),
 }
 
 impl Buffer<'_> {
@@ -86,7 +87,8 @@ impl<'a> Deref for Buffer<'a> {
         match self {
             Buffer::Borrowed(inner) => inner,
             Buffer::Owned(Some(inner)) => inner.borrow(),
-            _ => &[],
+            Buffer::Owned(None) => &[],
+            Buffer::Unbuffered(byte) => byte,
         }
     }
 }
@@ -96,7 +98,8 @@ impl<'a> DerefMut for Buffer<'a> {
         match self {
             Buffer::Borrowed(inner) => inner,
             Buffer::Owned(Some(inner)) => inner.borrow_mut(),
-            _ => &mut [],
+            Buffer::Owned(None) => &mut [],
+            Buffer::Unbuffered(byte) => byte,
         }
     }
 }
@@ -289,6 +292,19 @@ impl Read for FILE {
         }
         if unget_read_size != 0 {
             return Ok(unget_read_size);
+        }
+        if matches!(self.read_buf, Buffer::Unbuffered(_)) && self.read_pos == self.read_size && !out.is_empty() {
+            return match self.file.read(out) {
+                Ok(0) => {
+                    self.flags |= F_EOF;
+                    Ok(0)
+                }
+                Err(err) => {
+                    self.flags |= F_ERR;
+                    Err(err)
+                }
+                read => read,
+            };
         }
 
         let len = {
@@ -1554,8 +1570,11 @@ pub unsafe extern "C" fn setvbuf(
             Buffer::Borrowed(unsafe { slice::from_raw_parts_mut(buf.cast::<u8>(), size) })
         }
     } else {
-        Buffer::Unbuffered
+        Buffer::Unbuffered([0])
     };
+    // What the old buffer held goes with it.
+    stream.read_pos = 0;
+    stream.read_size = 0;
 
     // SAFETY: We take out stream.writer then immediately set again
     let writer = core::mem::replace(&mut stream.writer, unsafe { core::mem::zeroed() });
