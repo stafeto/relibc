@@ -7,7 +7,7 @@
 //! each, 64 messages in all for the queues and XSI queues together.
 
 use alloc::boxed::Box;
-use core::{ptr, sync::atomic::{AtomicU32, Ordering}};
+use core::{ptr, sync::atomic::{AtomicU32, AtomicU64, Ordering}};
 
 use crate::{
     c_str::CStr,
@@ -95,7 +95,7 @@ pub unsafe extern "C" fn mq_close(mqdes: mqd_t) -> c_int {
     // The close removes the registration for notice that this process made
     // with the descriptor, also when a child of `fork` still holds a copy of
     // it; a child that closes its copy leaves its parent's registration.
-    if registered_here(mqdes, false) {
+    if forget_descriptor(mqdes) {
         let _ = ipc::ipc_fd(mqdes, ipc::op::MQ_NOTIFY, &[0, 0], ipc::NO_CRED, &[], &mut out, ipc::NO_DEADLINE);
     }
     close(mqdes)
@@ -327,36 +327,57 @@ struct Watch {
     process: c_int,
 }
 
-/// The descriptors this process has registered for notice, and the process
+/// The registrations for notice this process has made, each the descriptor
+/// above the number the pipe service gave it (0: a free place), and the process
 /// that made the entries (a child of `fork` has the parent's memory and none
 /// of its registrations).
-static REGISTERED: [core::sync::atomic::AtomicI32; 16] =
-    [const { core::sync::atomic::AtomicI32::new(-1) }; 16];
+static REGISTERED: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
 static REGISTERED_BY: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(0);
 
-/// Notes (`add`) or looks up and forgets (not `add`) a registration of this
-/// process for `mqdes`; whether there was one.
-fn registered_here(mqdes: mqd_t, add: bool) -> bool {
+fn entry(mqdes: mqd_t, number: u64) -> u64 {
+    u64::from(mqdes as u32) << 32 | u64::from(number as u32)
+}
+
+/// The places of this process: those of a parent are emptied first.
+fn registered() -> &'static [AtomicU64; 16] {
     let me = getpid();
     if REGISTERED_BY.swap(me, Ordering::SeqCst) != me {
         for slot in &REGISTERED {
-            slot.store(-1, Ordering::SeqCst);
+            slot.store(0, Ordering::SeqCst);
         }
     }
-    if add {
-        for slot in &REGISTERED {
-            if slot
-                .compare_exchange(-1, mqdes, Ordering::SeqCst, Ordering::SeqCst)
-                .is_ok()
-            {
-                return true;
-            }
-        }
-        return false;
+    &REGISTERED
+}
+
+/// Notes a registration of this process. With no place left the close of the
+/// descriptor removes the registration only when no copy of it is open.
+fn note_registration(mqdes: mqd_t, number: u64) {
+    let _ = registered().iter().any(|slot| {
+        slot.compare_exchange(0, entry(mqdes, number), Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    });
+}
+
+/// Forgets the registration `number` of `mqdes`: each watcher its own.
+fn forget_registration(mqdes: mqd_t, number: u64) {
+    for slot in registered() {
+        let _ = slot.compare_exchange(entry(mqdes, number), 0, Ordering::SeqCst, Ordering::SeqCst);
     }
-    REGISTERED
-        .iter()
-        .any(|slot| slot.compare_exchange(mqdes, -1, Ordering::SeqCst, Ordering::SeqCst).is_ok())
+}
+
+/// Forgets the registrations this process made with `mqdes`; whether there was
+/// one.
+fn forget_descriptor(mqdes: mqd_t) -> bool {
+    let mut any = false;
+    for slot in registered() {
+        let found = slot.load(Ordering::SeqCst);
+        if found != 0 && (found >> 32) as u32 == mqdes as u32 {
+            any |= slot
+                .compare_exchange(found, 0, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok();
+        }
+    }
+    any
 }
 
 /// The notices the watchers of this process have given.
@@ -379,12 +400,10 @@ extern "C" fn watcher(arg: *mut core::ffi::c_void) -> *mut core::ffi::c_void {
         ipc::NO_DEADLINE,
     );
     WATCHES.fetch_sub(1, Ordering::Relaxed);
+    forget_registration(watch.mqdes, watch.number);
     // 1: a message came to the empty queue; the wait of another end (the
-    // registration was removed, the queue closed) sends nothing. Whoever
-    // removed the registration forgot it, and the descriptor may have the
-    // next one already.
+    // registration was removed, the queue closed) sends nothing.
     if matches!(answer, Ok(reply) if reply.words[0] == 1) {
-        registered_here(watch.mqdes, false);
         if watch.notify == SIGEV_SIGNAL && watch.signo != 0 {
             sigqueue(watch.process, watch.signo, watch.value);
         } else if watch.notify == SIGEV_THREAD
@@ -404,7 +423,7 @@ pub unsafe extern "C" fn mq_notify(mqdes: mqd_t, notification: *const sigevent) 
     if notification.is_null() {
         return match ipc::ipc_fd(mqdes, ipc::op::MQ_NOTIFY, &[0, 0], ipc::NO_CRED, &[], &mut out, ipc::NO_DEADLINE) {
             Ok(_) => {
-                registered_here(mqdes, false);
+                forget_descriptor(mqdes);
                 0
             }
             Err(errno) => fail(errno),
@@ -423,7 +442,7 @@ pub unsafe extern "C" fn mq_notify(mqdes: mqd_t, notification: *const sigevent) 
         Ok(reply) => reply.words[0],
         Err(errno) => return fail(errno),
     };
-    registered_here(mqdes, true);
+    note_registration(mqdes, number);
     let watch = Box::into_raw(Box::new(Watch {
         mqdes,
         number,
@@ -446,7 +465,7 @@ pub unsafe extern "C" fn mq_notify(mqdes: mqd_t, notification: *const sigevent) 
     if made != 0 {
         drop(unsafe { Box::from_raw(watch) });
         WATCHES.fetch_sub(1, Ordering::Relaxed);
-        registered_here(mqdes, false);
+        forget_registration(mqdes, number);
         let _ = ipc::ipc_fd(mqdes, ipc::op::MQ_NOTIFY, &[0, 0], ipc::NO_CRED, &[], &mut out, ipc::NO_DEADLINE);
         return fail(made);
     }
