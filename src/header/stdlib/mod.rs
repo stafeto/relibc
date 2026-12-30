@@ -38,6 +38,7 @@ use crate::{
     sync::Once,
 };
 
+pub(crate) mod caller;
 mod rand48;
 mod random;
 mod sort;
@@ -528,14 +529,26 @@ unsafe fn find_env(search: *const c_char) -> Option<(usize, *mut c_char)> {
 /// mode (AT_SECURE of the auxiliary vector, as `setlocale` reads it).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn secure_getenv(name: *const c_char) -> *mut c_char {
-    use crate::header::unistd::{getegid, geteuid, getgid, getuid};
-    let errno = crate::platform::ERRNO.get();
-    let secure = crate::header::sys_auxv::getauxval(crate::header::elf::AT_SECURE as _) != 0;
-    crate::platform::ERRNO.set(errno);
-    if secure || getuid() != geteuid() || getgid() != getegid() {
+    // The IDs are asked for a variable that is set, so that a lookup of an
+    // unset one costs what getenv costs.
+    let value = unsafe { getenv(name) };
+    if value.is_null() || secure_execution() {
         return ptr::null_mut();
     }
-    unsafe { getenv(name) }
+    value
+}
+
+/// Whether the caller of the program may differ from the one whose rights it
+/// uses: the start was in the secure mode, or a real ID differs from the
+/// effective one. errno is kept.
+pub(crate) fn secure_execution() -> bool {
+    use crate::header::unistd::{getegid, geteuid, getgid, getuid};
+    let errno = crate::platform::ERRNO.get();
+    let secure = crate::header::sys_auxv::getauxval(crate::header::elf::AT_SECURE as _) != 0
+        || getuid() != geteuid()
+        || getgid() != getegid();
+    crate::platform::ERRNO.set(errno);
+    secure
 }
 
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/getenv.html>.
