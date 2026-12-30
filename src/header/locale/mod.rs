@@ -272,14 +272,6 @@ fn environment_locale_name(category: c_int) -> String {
         .unwrap_or_else(|| String::from("C.UTF-8"))
 }
 
-/// Whether the process started in the secure mode (AT_SECURE).
-fn secure_mode() -> bool {
-    let errno = crate::platform::ERRNO.get();
-    let secure = crate::header::sys_auxv::getauxval(crate::header::elf::AT_SECURE as _) != 0;
-    crate::platform::ERRNO.set(errno);
-    secure
-}
-
 /// The data of the locale `name` (not empty). The multibyte encoding is
 /// always UTF-8, so the names of the UTF-8 forms of the POSIX locale name
 /// that locale. Any other name is a file of the locale definitions; one with
@@ -318,7 +310,7 @@ fn locale_for_name(name: &str, from_environment: bool) -> Result<Box<LocaleData>
 pub(crate) fn load_locale_file(name: &str) -> Result<Box<LocaleData>, Errno> {
     // A name with a slash would leave the directory of the definitions: a
     // set-ID program does not follow it.
-    if name.contains('/') && secure_mode() {
+    if name.contains('/') && crate::header::stdlib::secure_mode() {
         return Err(Errno(errno::EINVAL));
     }
     let mut path = String::from("/usr/share/i18n/locales/");

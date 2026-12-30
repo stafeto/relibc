@@ -524,29 +524,22 @@ unsafe fn find_env(search: *const c_char) -> Option<(usize, *mut c_char)> {
 
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/secure_getenv.html>.
 ///
-/// The environment is not consulted by a program that runs with the privileges
-/// of another user than the one who started it, or that started in the secure
-/// mode (AT_SECURE of the auxiliary vector, as `setlocale` reads it).
+/// Null in a process that started in the secure mode (`secure_mode`). POSIX
+/// judges the IDs "during program startup".
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn secure_getenv(name: *const c_char) -> *mut c_char {
-    // The IDs are asked for a variable that is set, so that a lookup of an
-    // unset one costs what getenv costs.
-    let value = unsafe { getenv(name) };
-    if value.is_null() || secure_execution() {
+    if secure_mode() {
         return ptr::null_mut();
     }
-    value
+    unsafe { getenv(name) }
 }
 
-/// Whether the caller of the program may differ from the one whose rights it
-/// uses: the start was in the secure mode, or a real ID differs from the
-/// effective one. errno is kept.
-pub(crate) fn secure_execution() -> bool {
-    use crate::header::unistd::{getegid, geteuid, getgid, getuid};
+/// Whether the process started in the secure mode (AT_SECURE): its effective
+/// user or group ID differed from the real one then. A program that changes
+/// its IDs later keeps its environment. errno is kept.
+pub(crate) fn secure_mode() -> bool {
     let errno = crate::platform::ERRNO.get();
-    let secure = crate::header::sys_auxv::getauxval(crate::header::elf::AT_SECURE as _) != 0
-        || getuid() != geteuid()
-        || getgid() != getegid();
+    let secure = crate::header::sys_auxv::getauxval(crate::header::elf::AT_SECURE as _) != 0;
     crate::platform::ERRNO.set(errno);
     secure
 }

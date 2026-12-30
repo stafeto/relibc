@@ -15,7 +15,7 @@ use crate::{
     header::{
         errno::{EBADF, EINVAL, ENOENT, ENOMSG},
         fcntl::O_RDONLY,
-        stdlib::{caller, getenv, secure_execution, secure_getenv},
+        stdlib::{caller, getenv, secure_mode, secure_getenv},
     },
     io::Read,
     platform::{
@@ -166,7 +166,7 @@ pub unsafe extern "C" fn catopen(name: *const c_char, oflag: c_int) -> nl_catd {
         .unwrap_or(b"C");
         // The language goes into %L, %l, %t and %c of the templates: in the
         // secure mode it names no directory.
-        let lang = if caller::locale_refused(lang, secure_execution) {
+        let lang = if caller::locale_refused(lang, secure_mode) {
             b"C"
         } else {
             lang

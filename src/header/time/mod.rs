@@ -8,7 +8,7 @@ use crate::{
     header::{
         errno::{EINVAL, ENOMEM, EOVERFLOW, ETIMEDOUT},
         signal::sigevent,
-        stdlib::{caller, getenv, secure_execution, secure_getenv},
+        stdlib::{caller, getenv, secure_mode, secure_getenv},
         time::posix_tz::PosixTz,
         unistd::readlink,
     },
@@ -559,7 +559,8 @@ pub unsafe extern "C" fn mktime(timeptr: *mut tm) -> time_t {
             let utc_datetime = naive_local.and_utc();
             let timestamp = utc_datetime.timestamp();
 
-            let tz_posix = get_current_time_zone();
+            let mut buffer = [0; ZONE_NAME_MAX + 1];
+            let tz_posix = get_current_time_zone(&mut buffer);
             let tz = PosixTz::parse(tz_posix);
 
             unsafe {
@@ -820,7 +821,8 @@ pub unsafe extern "C" fn tzset() {
         }
         None => {
             // POSIX
-            let tz_posix = get_current_time_zone();
+            let mut buffer = [0; ZONE_NAME_MAX + 1];
+            let tz_posix = get_current_time_zone(&mut buffer);
             let tz = PosixTz::parse(tz_posix);
             unsafe {
                 set_timezone_posix(&mut lock, &tz);
@@ -870,11 +872,15 @@ unsafe fn clear_timezone(guard: &mut MutexGuard<'_, (Option<CString>, Option<CSt
     }
 }
 
+/// The longest target of `/etc/localtime` that is read, in bytes.
+const ZONE_NAME_MAX: size_t = 100;
+/// Where the name of the system's zone is kept for the caller; the last byte
+/// stays 0.
+type ZoneBuffer = [u8; ZONE_NAME_MAX + 1];
+
 #[inline(always)]
-fn get_system_time_zone<'a>() -> Option<&'a str> {
+fn get_system_time_zone(buffer: &mut ZoneBuffer) -> Option<&str> {
     // Resolve the symlink for localtime
-    const BSIZE: size_t = 100;
-    let mut buffer: [u8; BSIZE] = [0; BSIZE];
 
     #[cfg(not(target_os = "redox"))]
     let (localtime, prefix) = (c"/etc/localtime", "/usr/share/zoneinfo/");
@@ -882,7 +888,7 @@ fn get_system_time_zone<'a>() -> Option<&'a str> {
     #[cfg(target_os = "redox")]
     let (localtime, prefix) = (c"/etc/localtime", "/usr/share/zoneinfo/");
 
-    if unsafe { readlink(localtime.as_ptr().cast(), buffer.as_mut_ptr().cast(), BSIZE) } == -1 {
+    if unsafe { readlink(localtime.as_ptr().cast(), buffer.as_mut_ptr().cast(), ZONE_NAME_MAX) } == -1 {
         return None;
     }
 
@@ -897,20 +903,20 @@ fn get_system_time_zone<'a>() -> Option<&'a str> {
     None
 }
 
-fn get_current_time_zone<'a>() -> &'a str {
+fn get_current_time_zone(buffer: &mut ZoneBuffer) -> &str {
     // Check the `TZ` environment variable. In the secure mode an absolute
     // path counts as unset: the file would be opened with the rights of the
     // program's owner.
     let tz_env = unsafe { getenv(c"TZ".as_ptr().cast()) };
     if !tz_env.is_null()
         && let Ok(tz) = unsafe { CStr::from_ptr(tz_env) }.to_str()
-        && !caller::zone_refused(tz, secure_execution)
+        && !caller::zone_refused(tz, secure_mode)
     {
         return tz;
     }
 
     // Fallback to the system's default time zone
-    if let Some(tz) = get_system_time_zone() {
+    if let Some(tz) = get_system_time_zone(buffer) {
         return tz;
     }
 
@@ -920,7 +926,7 @@ fn get_current_time_zone<'a>() -> &'a str {
 
 #[inline(always)]
 fn time_zone() -> Option<Tz> {
-    Tz::named(get_current_time_zone())
+    Tz::named(get_current_time_zone(&mut [0; ZONE_NAME_MAX + 1]))
 }
 
 #[inline(always)]
