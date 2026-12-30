@@ -8,7 +8,7 @@ use crate::{
     header::{
         errno::{EINVAL, ENOMEM, EOVERFLOW, ETIMEDOUT},
         signal::sigevent,
-        stdlib::getenv,
+        stdlib::{caller, getenv, secure_execution, secure_getenv},
         time::posix_tz::PosixTz,
         unistd::readlink,
     },
@@ -394,7 +394,8 @@ pub unsafe extern "C" fn getdate(string: *const c_char) -> *mut tm {
         unsafe { getdate_err = code };
         ptr::null_mut()
     };
-    let mask = unsafe { getenv(c"DATEMSK".as_ptr().cast()) };
+    // In the secure mode the caller names no file of templates.
+    let mask = unsafe { secure_getenv(c"DATEMSK".as_ptr().cast()) };
     if mask.is_null() || unsafe { *mask } == 0 {
         return fail(1);
     }
@@ -897,10 +898,13 @@ fn get_system_time_zone<'a>() -> Option<&'a str> {
 }
 
 fn get_current_time_zone<'a>() -> &'a str {
-    // Check the `TZ` environment variable
+    // Check the `TZ` environment variable. In the secure mode an absolute
+    // path counts as unset: the file would be opened with the rights of the
+    // program's owner.
     let tz_env = unsafe { getenv(c"TZ".as_ptr().cast()) };
     if !tz_env.is_null()
         && let Ok(tz) = unsafe { CStr::from_ptr(tz_env) }.to_str()
+        && !caller::zone_refused(tz, secure_execution)
     {
         return tz;
     }
