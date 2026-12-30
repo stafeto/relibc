@@ -15,8 +15,11 @@ pub const RELIBC_LOG_ENV_VAR_STR: &str = "RELIBC_LOG_LEVEL";
 pub unsafe fn init() -> Result<(), SetLoggerError> {
     let (level, name) = unsafe {
         (
-            CStr::from_nullable_ptr(crate::header::stdlib::getenv(RELIBC_LOG_ENV_VAR.as_ptr()))
-                .and_then(|s| s.to_str().ok()),
+            // The caller of a set-ID program does not turn its traces on.
+            CStr::from_nullable_ptr(crate::header::stdlib::secure_getenv(
+                RELIBC_LOG_ENV_VAR.as_ptr(),
+            ))
+            .and_then(|s| s.to_str().ok()),
             CStr::from_nullable_ptr(crate::platform::program_invocation_short_name)
                 .and_then(|s| s.to_str().ok()),
         )
