@@ -1625,7 +1625,8 @@ pub unsafe extern "C" fn tempnam(dir: *const c_char, pfx: *const c_char) -> *mut
 
     // directory search order is env!(TMPDIR), dir, P_tmpdir, "/tmp"
     let dirname = {
-        let tmpdir = unsafe { stdlib::getenv(c"TMPDIR".as_ptr().cast()) };
+        // Null in the secure mode: the caller names no directory there.
+        let tmpdir = unsafe { stdlib::secure_getenv(c"TMPDIR".as_ptr().cast()) };
         [tmpdir, dir, P_tmpdir.as_ptr().cast()]
             .iter()
             .copied()
