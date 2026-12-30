@@ -350,9 +350,13 @@ pub unsafe extern "C" fn clock_settime(clock_id: clockid_t, tp: *const timespec)
 #[deprecated]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ctime(clock: *const time_t) -> *mut c_char {
+    let local = unsafe { localtime(clock) };
+    if local.is_null() {
+        return ptr::null_mut();
+    }
     unsafe {
         #[expect(deprecated)]
-        asctime(localtime(clock))
+        asctime(local)
     }
 }
 
@@ -366,7 +370,9 @@ pub unsafe extern "C" fn ctime(clock: *const time_t) -> *mut c_char {
 pub unsafe extern "C" fn ctime_r(clock: *const time_t, buf: *mut c_char) -> *mut c_char {
     // Using MaybeUninit<tm> seems to cause a panic during the build process
     let mut tm1 = blank_tm();
-    unsafe { localtime_r(clock, &raw mut tm1) };
+    if unsafe { localtime_r(clock, &raw mut tm1) }.is_null() {
+        return ptr::null_mut();
+    }
     unsafe {
         #[expect(deprecated)]
         asctime_r(&raw const tm1, buf)
@@ -455,8 +461,11 @@ pub unsafe extern "C" fn gmtime_r(timer: *const time_t, result: *mut tm) -> *mut
     // to an `Out<tm>`.
     let result_out = unsafe { Out::nonnull(result) };
 
-    let _ = get_localtime(timer_val, result_out);
-    result
+    // Universal time, whatever TZ says.
+    match break_down(&Tz::utc(), timer_val, result_out) {
+        true => result,
+        false => ptr::null_mut(),
+    }
 }
 
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/localtime.html>.
@@ -499,12 +508,16 @@ pub unsafe extern "C" fn localtime_r(timer: *const time_t, result: *mut tm) -> *
     // SAFETY: the caller is required to ensure that `daylight`, `timezone`
     // and `tzname` are not accessed by user code.
     unsafe { clear_timezone(&mut lock) };
-    if let Some(tz) = get_localtime(timer_val, result_out) {
-        // SAFETY: the caller is required to ensure that `daylight`,
-        // `timezone` and `tzname` are not accessed by user code.
-        unsafe { set_timezone(&mut lock, tz) };
+    // POSIX TODO
+    let tz = time_zone().unwrap_or_else(Tz::utc);
+    let done = break_down(&tz, timer_val, result_out);
+    // SAFETY: the caller is required to ensure that `daylight`,
+    // `timezone` and `tzname` are not accessed by user code.
+    unsafe { set_timezone(&mut lock, tz) };
+    match done {
+        true => result,
+        false => ptr::null_mut(),
     }
-    result
 }
 
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/mktime.html>.
@@ -929,17 +942,15 @@ fn time_zone() -> Option<Tz> {
     Tz::named(get_current_time_zone(&mut [0; ZONE_NAME_MAX + 1]))
 }
 
-#[inline(always)]
-fn get_localtime(timer: time_t, mut result: Out<tm>) -> Option<Tz> {
-    // POSIX TODO
-    let tz = time_zone().unwrap_or_else(Tz::utc);
-
-    // Convert UTC time to local time
+/// Writes the time `timer` in the zone `tz` to `result`; false with EOVERFLOW
+/// for a time the calendar does not reach.
+fn break_down(tz: &Tz, timer: time_t, mut result: Out<tm>) -> bool {
     let MappedLocalTime::Single(local) = tz.timestamp_opt(timer, 0) else {
-        return None;
+        platform::ERRNO.set(EOVERFLOW);
+        return false;
     };
     result.write(datetime_to_tm(&local));
-    Some(tz)
+    true
 }
 
 fn datetime_to_tm(local_time: &DateTime<Tz>) -> tm {
