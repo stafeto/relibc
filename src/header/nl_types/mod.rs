@@ -15,7 +15,7 @@ use crate::{
     header::{
         errno::{EBADF, EINVAL, ENOENT, ENOMSG},
         fcntl::O_RDONLY,
-        stdlib::getenv,
+        stdlib::{caller, getenv, secure_execution, secure_getenv},
     },
     io::Read,
     platform::{
@@ -130,6 +130,12 @@ fn environment(name: &core::ffi::CStr) -> Option<&'static [u8]> {
     (!value.is_null()).then(|| unsafe { CStr::from_ptr(value) }.to_bytes())
 }
 
+/// `environment` through secure_getenv.
+fn secure_environment(name: &core::ffi::CStr) -> Option<&'static [u8]> {
+    let value = unsafe { secure_getenv(name.as_ptr()) };
+    (!value.is_null()).then(|| unsafe { CStr::from_ptr(value) }.to_bytes())
+}
+
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/catopen.html>.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn catopen(name: *const c_char, oflag: c_int) -> nl_catd {
@@ -158,7 +164,16 @@ pub unsafe extern "C" fn catopen(name: *const c_char, oflag: c_int) -> nl_catd {
             environment(c"LANG").filter(|v| !v.is_empty())
         }
         .unwrap_or(b"C");
-        let nlspath = environment(c"NLSPATH")
+        // The language goes into %L, %l, %t and %c of the templates: in the
+        // secure mode it names no directory.
+        let lang = if caller::locale_refused(lang, secure_execution) {
+            b"C"
+        } else {
+            lang
+        };
+        // The templates of the caller are not taken in the secure mode: the
+        // texts of a catalog reach printf as formats.
+        let nlspath = secure_environment(c"NLSPATH")
             .filter(|v| !v.is_empty())
             .unwrap_or(DEFAULT_NLSPATH);
         let mut result = Err(ENOENT);
