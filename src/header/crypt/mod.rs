@@ -36,9 +36,11 @@ const ARGON2_WORK: u64 = 1 << 19;
 #[thread_local]
 static NO_MEMORY: Cell<bool> = Cell::new(false);
 
-/// Whether the heap gives `bytes` at once. The hashes of $7$ and $argon2
-/// allocate their work memory with no way to fail: a request the process
-/// cannot meet would end it.
+/// Whether the heap gives `bytes` at once, for $7$: the scrypt crate takes no
+/// memory from its caller and allocates with no way to fail, so a request the
+/// process cannot meet would end it. This is a look ahead only: the block is
+/// freed before the hash allocates its own, and a thread that takes the memory
+/// in between still ends the process.
 fn room_for(bytes: u64) -> bool {
     let mut room: Vec<u8> = Vec::new();
     let given = usize::try_from(bytes).is_ok_and(|bytes| room.try_reserve_exact(bytes).is_ok());
@@ -51,7 +53,6 @@ fn room_for(bytes: u64) -> bool {
 }
 
 mod argon2;
-mod blowfish;
 mod md5;
 mod pbkdf2;
 mod scrypt;
@@ -59,7 +60,6 @@ mod sha;
 
 use self::{
     argon2::crypt_argon2,
-    blowfish::crypt_blowfish,
     md5::crypt_md5,
     pbkdf2::crypt_pbkdf2,
     scrypt::crypt_scrypt,
@@ -139,8 +139,6 @@ pub unsafe extern "C" fn crypt_r(
     let encoded = if setting.starts_with('$') {
         if setting.starts_with("$1$") {
             crypt_md5(key, setting)
-        } else if setting.starts_with("$2") && setting.as_bytes().get(3) == Some(&b'$') {
-            crypt_blowfish(key, setting)
         } else if setting.starts_with("$5$") {
             crypt_sha(key, setting, Sha256)
         } else if setting.starts_with("$6$") {
@@ -152,6 +150,8 @@ pub unsafe extern "C" fn crypt_r(
         } else if setting.starts_with("$argon2") {
             crypt_argon2(key, setting)
         } else {
+            // bcrypt ($2a$, $2b$, $2x$, $2y$) among them: there is no code
+            // for it here.
             platform::ERRNO.set(EINVAL);
             return ptr::null_mut();
         }

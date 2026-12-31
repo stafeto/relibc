@@ -260,8 +260,7 @@ impl GlobalLocaleData {
     }
 
     pub fn get_name(&self, category: i32) -> Option<&CString> {
-        self.names
-            .get(usize::try_from(category).expect("all category constants are positive"))
+        self.names.get(usize::try_from(category).ok()?)
     }
     pub fn set_name(&mut self, category: i32, name: CString) -> Option<&CString> {
         let category = usize::try_from(category).expect("all category constants are positive");

@@ -71,8 +71,8 @@ unsafe fn in_object(addr: usize, headers: &[Elf64_Phdr], name: *mut c_char) -> O
     })
 }
 
-/// The defined function or object of the dynamic symbol table with the largest
-/// address that is not above `addr`: its name and address.
+/// The defined function or object of the dynamic symbol table that holds
+/// `addr` (of several, the one with the largest address): its name and address.
 ///
 /// # Safety
 /// `headers` are those of a mapped object.
@@ -109,6 +109,8 @@ unsafe fn nearest(addr: usize, headers: &[Elf64_Phdr]) -> Option<(*const c_char,
                 || symbol.st_shndx == SHN_ABS
                 || !matches!(kind, STT_OBJECT | STT_FUNC | STT_GNU_IFUNC)
                 || value > addr
+                // An address past the end of a symbol is not of it.
+                || (addr != value && addr - value >= symbol.st_size as usize)
                 || best.is_some_and(|(_, start)| value <= start)
             {
                 continue;

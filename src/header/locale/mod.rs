@@ -13,6 +13,7 @@ use crate::{
     header::{errno, fcntl},
     io::Read,
     platform::types::{c_char, c_int},
+    sync::Mutex,
 };
 
 // Can't use &str because of the mutability
@@ -93,6 +94,9 @@ fn is_posix_locale_name(name: &str) -> bool {
     )
 }
 
+/// The names of the environment that were kept with no definition file.
+static KEPT_NAMES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/setlocale.html>.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn setlocale(category: c_int, locale: *const c_char) -> *mut c_char {
@@ -123,7 +127,11 @@ pub unsafe extern "C" fn setlocale(category: c_int, locale: *const c_char) -> *m
     } else {
         return ptr::null_mut();
     };
-    if parts.len() != 1 && (category != LC_ALL || parts.len() != LC_ALL as usize) {
+    if parts.len() != 1
+        && (category != LC_ALL
+            || parts.len() != LC_ALL as usize
+            || parts.iter().any(|part| part.is_empty()))
+    {
         return ptr::null_mut();
     }
     let from_environment = name.is_empty();
@@ -321,12 +329,19 @@ fn locale_for_name(name: &str, from_environment: bool) -> Result<Box<LocaleData>
     match load_locale_file(name) {
         // A name of the environment with no definition file is kept under its own name with
         // the data of C.UTF-8 (the one encoding is UTF-8), so that a program started with
-        // `LANG=en_US` goes on, as in musl. A name the program gives itself with no data is
-        // ENOENT (newlocale) and NULL (setlocale), as POSIX asks: libc++'s `std::locale(name)`
-        // throws on it. A name with a slash or a dot first is refused.
-        Err(Errno(errno::ENOENT))
-            if from_environment && !name.contains('/') && !name.starts_with('.') =>
-        {
+        // `LANG=en_US` goes on, as in musl. A query gives such a name back, so a later call
+        // takes it by name: a program restores what it saved. Another name the program gives
+        // itself with no data is ENOENT (newlocale) and NULL (setlocale), as POSIX asks:
+        // libc++'s `std::locale(name)` throws on it. A name with a slash, a ';' or a dot
+        // first is refused.
+        Err(Errno(errno::ENOENT)) if !name.contains(['/', ';']) && !name.starts_with('.') => {
+            let mut kept = KEPT_NAMES.lock();
+            if !kept.iter().any(|each| each == name) {
+                if !from_environment {
+                    return Err(Errno(errno::ENOENT));
+                }
+                kept.push(String::from(name));
+            }
             let mut data = LocaleData::posix();
             data.name = CString::from_str(name).map_err(|_| Errno(errno::EINVAL))?;
             data.utf8 = true;

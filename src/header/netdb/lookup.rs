@@ -385,6 +385,10 @@ fn query(name: &str, q_type: u16) -> Result<Vec<DnsAnswer>, Errno> {
                     failed = true;
                     break;
                 };
+                // Whether the reply is of a server asked before this one: its
+                // failure does not end the wait for this one.
+                let late = plain::from_bytes::<sockaddr_in>(&from)
+                    .is_ok_and(|sender| sender.sin_addr.s_addr != server);
                 match judge(&buffer[..count], &from, asked, id, name, q_type) {
                     Verdict::Discard => {}
                     Verdict::Answer(records) => {
@@ -405,6 +409,9 @@ fn query(name: &str, q_type: u16) -> Result<Vec<DnsAnswer>, Errno> {
                             // as in musl: the next one is asked and the lookup ends in EAI_AGAIN.
                             if records.is_empty() {
                                 failed = true;
+                                if late {
+                                    continue;
+                                }
                                 break;
                             }
                         }
@@ -412,11 +419,15 @@ fn query(name: &str, q_type: u16) -> Result<Vec<DnsAnswer>, Errno> {
                     }
                     Verdict::Next => {
                         failed = true;
-                        break;
+                        if !late {
+                            break;
+                        }
                     }
                     Verdict::Unreadable => {
                         unreadable = true;
-                        break;
+                        if !late {
+                            break;
+                        }
                     }
                 }
             }

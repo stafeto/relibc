@@ -5,9 +5,10 @@
 use crate::{
     error::ResultExt,
     header::{
+        bits_timeval::timeval,
+        errno::{ECHILD, EINVAL},
         signal::siginfo_t,
         sys_resource::{RUSAGE_CHILDREN, rusage},
-        bits_timeval::timeval,
         unistd::getpgrp,
     },
     out::Out,
@@ -124,6 +125,11 @@ pub unsafe extern "C" fn wait4(
     if usage.is_null() {
         return unsafe { waitpid(pid, stat_loc, options) };
     }
+    // The bits waitpid refuses are refused before the first wait.
+    if options & !(WNOHANG | WUNTRACED | WCONTINUED) != 0 {
+        crate::platform::ERRNO.set(EINVAL);
+        return -1;
+    }
     let (idtype, id) = match pid {
         -1 => (P_ALL, 0),
         0 => (P_PGID, getpgrp()),
@@ -148,8 +154,9 @@ pub unsafe extern "C" fn wait4(
         }
         let before = children_usage();
         let status = unsafe { waitpid(child, stat_loc, options | WNOHANG) };
-        if status == 0 {
-            // Another thread took the report.
+        if status == 0 || status < 0 && crate::platform::ERRNO.get() == ECHILD {
+            // Another thread took the report, and with it the child when it
+            // had ended. The next wait tells what is left.
             continue;
         }
         if status > 0 {
