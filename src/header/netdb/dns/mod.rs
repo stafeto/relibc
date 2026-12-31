@@ -127,14 +127,19 @@ impl Dns {
         let mut answers = Vec::new();
         for _answer_i in 0..answers_len {
             let answer = (|| -> Result<DnsAnswer, String> {
-                Ok(DnsAnswer {
+                let mut record = DnsAnswer {
                     name: pop_name!(),
                     a_type: pop_n16!(),
                     a_class: pop_n16!(),
                     ttl_a: pop_n16!(),
                     ttl_b: pop_n16!(),
                     data: pop_data!(),
-                })
+                    target: String::new(),
+                };
+                if record.a_type == 5 {
+                    record.target = read_name(data, i - record.data.len())?.0;
+                }
+                Ok(record)
             })();
             match answer {
                 Ok(record) => answers.push(record),

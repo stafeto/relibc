@@ -18,4 +18,7 @@ pub struct DnsAnswer {
     pub ttl_a: u16,
     pub ttl_b: u16,
     pub data: Vec<u8>,
+    /// The name a CNAME record (type 5) points to, read with the packet's
+    /// compression; empty for every other record.
+    pub target: String,
 }

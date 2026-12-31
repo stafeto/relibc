@@ -1,10 +1,13 @@
-use alloc::{string::ToString, vec::Vec};
+use alloc::{
+    string::{String, ToString},
+    vec::Vec,
+};
 use core::{net::Ipv4Addr, str::FromStr};
 
 use crate::{
     error::Errno,
     out::Out,
-    platform::{Pal, PalSocket, Sys},
+    platform::{Pal, PalSocket, Sys, types::c_int},
 };
 
 use crate::header::{
@@ -12,6 +15,7 @@ use crate::header::{
     errno::{EAGAIN, EBADMSG, EINPROGRESS, EINTR, EINVAL, EIO, ENOSYS, ETIMEDOUT},
     netinet_in::{IPPROTO_TCP, IPPROTO_UDP, in_addr, sockaddr_in},
     poll::{POLLIN, POLLOUT, pollfd},
+    pthread::{PTHREAD_CANCEL_DISABLE, PTHREAD_CANCEL_ENABLE, pthread_setcancelstate},
     sys_socket::constants::{
         AF_INET, MSG_NOSIGNAL, SO_ERROR, SOCK_CLOEXEC, SOCK_DGRAM, SOCK_NONBLOCK, SOCK_STREAM,
         SOL_SOCKET,
@@ -34,6 +38,36 @@ const SEND_TIMEOUT_MS: i64 = 5_000;
 /// bytes) and than a reply without EDNS (512).
 const REPLY_SIZE: usize = 1_024;
 
+/// The CNAME records followed in one answer.
+const MAX_ALIASES: usize = 16;
+/// Binds tried for a random source port before the system chooses one.
+const PORT_TRIES: u32 = 8;
+/// The first port and the count of the range of source ports (RFC 6335).
+const PORT_FIRST: u16 = 49_152;
+const PORT_COUNT: u16 = 16_384;
+
+/// A lookup defers a request to cancel its thread: the socket and the files of
+/// the lookup are closed before the thread reaches a cancellation point.
+/// `getaddrinfo` may be a cancellation point (XSH 2.9.5.2); this one is none.
+struct NoCancel(c_int);
+
+impl NoCancel {
+    fn new() -> Self {
+        let mut old = PTHREAD_CANCEL_ENABLE;
+        // SAFETY: `old` is a live local.
+        unsafe { pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &mut old) };
+        NoCancel(old)
+    }
+}
+
+impl Drop for NoCancel {
+    fn drop(&mut self) {
+        let mut ignored = 0;
+        // SAFETY: `ignored` is a live local.
+        unsafe { pthread_setcancelstate(self.0, &mut ignored) };
+    }
+}
+
 /// The socket of one lookup, closed on every path.
 struct Socket(i32);
 
@@ -49,11 +83,12 @@ fn monotonic_ms() -> i64 {
     i64::from(now.tv_sec) * 1_000 + i64::from(now.tv_nsec) / 1_000_000
 }
 
-/// 16 random bits for the transaction number (RFC 5452, 9.2), from the
-/// system's generator and from nothing else: a number from the clock would be
-/// one that an attacker can guess. None when the process has no source of
-/// entropy; a wait for the first seed that a signal handler ended goes on.
-fn transaction_id() -> Option<u16> {
+/// 16 random bits for the transaction number and the source port (RFC 5452,
+/// 9.2), from the system's generator and from nothing else: a number from the
+/// clock would be one that an attacker can guess. None when the process has no
+/// source of entropy; a wait for the first seed that a signal handler ended
+/// goes on.
+fn random_u16() -> Option<u16> {
     let mut bytes = [0u8; 2];
     loop {
         match Sys::getrandom(&mut bytes, 0) {
@@ -65,10 +100,14 @@ fn transaction_id() -> Option<u16> {
 }
 
 fn socket_address(server: u32) -> [u8; size_of::<sockaddr_in>()] {
+    address_of(server, 53)
+}
+
+fn address_of(server: u32, port: u16) -> [u8; size_of::<sockaddr_in>()] {
     let mut dest = [0_u8; size_of::<sockaddr_in>()];
     *plain::from_mut_bytes(&mut dest).unwrap() = sockaddr_in {
         sin_family: u16::try_from(AF_INET).expect("AF_INET is positive and below u16::MAX"),
-        sin_port: htons(53),
+        sin_port: htons(port),
         sin_addr: in_addr { s_addr: server },
         ..Default::default()
     };
@@ -76,6 +115,20 @@ fn socket_address(server: u32) -> [u8; size_of::<sockaddr_in>()] {
 }
 
 impl Socket {
+    /// A random source port (RFC 5452, 9.2). A port that is taken is drawn
+    /// again; after PORT_TRIES the system's choice at the first send stands.
+    fn bind_random_port(&self) {
+        for _ in 0..PORT_TRIES {
+            let Some(bits) = random_u16() else {
+                return;
+            };
+            let port = PORT_FIRST + bits % PORT_COUNT;
+            if Sys::bind(self.0, &address_of(0, port)).is_ok() {
+                return;
+            }
+        }
+    }
+
     fn wait(&self, events: i16, deadline: i64) -> Result<(), Errno> {
         loop {
             let left = deadline - monotonic_ms();
@@ -171,10 +224,39 @@ enum Verdict {
     Answer(Vec<DnsAnswer>),
     /// The server refuses or fails: ask the next one.
     Next,
+    /// The server's reply does not parse: ask the next one.
+    Unreadable,
+}
+
+/// The records of `answers` that belong to the question `name`: those of the
+/// name itself and of the names a chain of CNAME records leads to.
+fn owned(mut answers: Vec<DnsAnswer>, name: &str) -> Vec<DnsAnswer> {
+    let mut names = vec![name.to_string()];
+    let owns = |names: &[String], owner: &str| {
+        names.iter().any(|name| name.eq_ignore_ascii_case(owner))
+    };
+    let mut grew = true;
+    while grew && names.len() <= MAX_ALIASES {
+        grew = false;
+        for record in &answers {
+            if record.a_type == 0x0005
+                && record.a_class == 0x0001
+                && owns(&names, &record.name)
+                && !owns(&names, &record.target)
+                && names.len() <= MAX_ALIASES
+            {
+                names.push(record.target.clone());
+                grew = true;
+            }
+        }
+    }
+    answers.retain(|record| owns(&names, &record.name));
+    answers
 }
 
 /// Checks a datagram against the question (RFC 1035, 4.1.1; RFC 5452, 9.1):
-/// the sender, the transaction number, the QR bit and the question.
+/// the sender (one of `servers`, those asked so far), the transaction number,
+/// the QR bit and the question. The records given are those of the question.
 fn judge(
     reply: &[u8],
     from: &[u8],
@@ -182,26 +264,27 @@ fn judge(
     id: u16,
     name: &str,
     q_type: u16,
-) -> Result<Verdict, Errno> {
+) -> Verdict {
     if reply.len() < 12 || from.len() < size_of::<sockaddr_in>() {
-        return Ok(Verdict::Discard);
+        return Verdict::Discard;
     }
     let sender: &sockaddr_in = plain::from_bytes(&from[..size_of::<sockaddr_in>()]).unwrap();
     if sender.sin_port != htons(53) || !servers.contains(&sender.sin_addr.s_addr) {
-        return Ok(Verdict::Discard);
+        return Verdict::Discard;
     }
     if u16::from_be_bytes([reply[0], reply[1]]) != id || reply[2] & 0x80 == 0 {
-        return Ok(Verdict::Discard);
+        return Verdict::Discard;
     }
     if u16::from_be_bytes([reply[4], reply[5]]) != 1 {
-        return Ok(Verdict::Discard);
+        return Verdict::Discard;
     }
-    let response = if reply[2] & 0x02 != 0 {
+    let Ok(response) = (if reply[2] & 0x02 != 0 {
         Dns::parse_reply(reply, true)
     } else {
         Dns::parse(reply)
-    }
-    .map_err(|_| Errno(EBADMSG))?;
+    }) else {
+        return Verdict::Unreadable;
+    };
     let asked = response.queries.first();
     let same = asked.is_some_and(|question| {
         question.name.eq_ignore_ascii_case(name)
@@ -209,22 +292,23 @@ fn judge(
             && question.q_class == 1
     });
     if !same {
-        return Ok(Verdict::Discard);
+        return Verdict::Discard;
     }
     // The code of the answer: 0 gives the records, 3 (NXDOMAIN) ends the
     // lookup at once, anything else sends the query to the next server.
-    Ok(match reply[3] & 0x0F {
-        0 => Verdict::Answer(response.answers),
+    match reply[3] & 0x0F {
+        0 => Verdict::Answer(owned(response.answers, name)),
         3 => Verdict::Answer(Vec::new()),
         _ => Verdict::Next,
-    })
+    }
 }
 
 /// Asks the servers of `resolv.conf` for the records of `q_type` of `name`:
 /// `ATTEMPTS` rounds, in each the servers in turn, each with `SEND_TIMEOUT_MS`.
-/// Errors: `ETIMEDOUT` when nobody answered, `EAGAIN` when servers failed or
-/// refused, `EBADMSG` for a reply that does not parse, `ENOSYS` when the
-/// process has no source of entropy for the transaction number.
+/// A reply counts from a server asked so far. Errors: `ETIMEDOUT` when nobody
+/// answered, `EAGAIN` when servers failed or refused, `EBADMSG` when a reply
+/// did not parse and no server answered, `ENOSYS` when the process has no
+/// source of entropy for the transaction number.
 fn query(name: &str, q_type: u16) -> Result<Vec<DnsAnswer>, Errno> {
     let name = name.trim_end_matches('.');
     // A label past 63 bytes would read as a pointer to the server, and the
@@ -242,7 +326,7 @@ fn query(name: &str, q_type: u16) -> Result<Vec<DnsAnswer>, Errno> {
     }
 
     // Without entropy the lookup fails (EAI_SYSTEM with ENOSYS for getaddrinfo).
-    let id = transaction_id().ok_or(Errno(ENOSYS))?;
+    let id = random_u16().ok_or(Errno(ENOSYS))?;
     let packet = Dns {
         transaction_id: id,
         flags: 0x0100,
@@ -260,11 +344,18 @@ fn query(name: &str, q_type: u16) -> Result<Vec<DnsAnswer>, Errno> {
         SOCK_DGRAM | SOCK_CLOEXEC,
         i32::from(IPPROTO_UDP),
     )?);
+    sock.bind_random_port();
     let mut buffer = vec![0u8; REPLY_SIZE];
     let mut failed = false;
+    let mut unreadable = false;
 
-    for _ in 0..ATTEMPTS {
-        for &server in &servers {
+    for round in 0..ATTEMPTS {
+        for (place, &server) in servers.iter().enumerate() {
+            let asked = if round == 0 {
+                &servers[..=place]
+            } else {
+                &servers[..]
+            };
             if Sys::sendto(sock.0, &packet, 0, Some(&socket_address(server))).is_err() {
                 failed = true;
                 continue;
@@ -302,7 +393,7 @@ fn query(name: &str, q_type: u16) -> Result<Vec<DnsAnswer>, Errno> {
                     failed = true;
                     break;
                 };
-                match judge(&buffer[..count], &from, &servers, id, name, q_type)? {
+                match judge(&buffer[..count], &from, asked, id, name, q_type) {
                     Verdict::Discard => {}
                     Verdict::Answer(records) => {
                         if buffer[2] & 0x02 != 0 {
@@ -312,7 +403,7 @@ fn query(name: &str, q_type: u16) -> Result<Vec<DnsAnswer>, Errno> {
                             let peer = sender.sin_addr.s_addr;
                             if let Ok(reply) = tcp_reply(peer, &packet, deadline)
                                 && reply[2] & 0x02 == 0
-                                && let Ok(Verdict::Answer(full)) =
+                                && let Verdict::Answer(full) =
                                     judge(&reply, &from, &[peer], id, name, q_type)
                             {
                                 return Ok(full);
@@ -331,11 +422,21 @@ fn query(name: &str, q_type: u16) -> Result<Vec<DnsAnswer>, Errno> {
                         failed = true;
                         break;
                     }
+                    Verdict::Unreadable => {
+                        unreadable = true;
+                        break;
+                    }
                 }
             }
         }
     }
-    Err(Errno(if failed { EAGAIN } else { ETIMEDOUT }))
+    Err(Errno(if unreadable {
+        EBADMSG
+    } else if failed {
+        EAGAIN
+    } else {
+        ETIMEDOUT
+    }))
 }
 
 /// The IPv4 addresses `/etc/hosts` gives to `host`.
@@ -363,6 +464,7 @@ fn hosts_file(host: &str) -> Vec<in_addr> {
 }
 
 pub fn lookup_host(host: &str) -> Result<LookupHost, Errno> {
+    let _deferred = NoCancel::new();
     if let Some(host_direct_addr) = parse_ipv4_string(host) {
         // already an ip address
         return Ok(vec![in_addr {
@@ -421,6 +523,7 @@ fn hosts_names(addr: &in_addr) -> Vec<Vec<u8>> {
 }
 
 pub fn lookup_addr(addr: &in_addr) -> Result<Vec<Vec<u8>>, Errno> {
+    let _deferred = NoCancel::new();
     // The hosts file answers before the name server is asked.
     let known = hosts_names(addr);
     if !known.is_empty() {
