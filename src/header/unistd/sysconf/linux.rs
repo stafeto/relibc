@@ -229,6 +229,9 @@ pub(super) fn sysconf_impl(name: c_int) -> c_long {
         #[cfg(stafeto)]
         _SC_ARG_MAX => crate::header::limits::LAYER_ARG_MAX as c_long,
         // TODO: getrlimit
+        #[cfg(stafeto)]
+        _SC_CHILD_MAX => 160,
+        #[cfg(not(stafeto))]
         _SC_CHILD_MAX => -1,
         // stafeto: the process record holds 32 groups (the same as the header).
         #[cfg(stafeto)]
