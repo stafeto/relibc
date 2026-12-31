@@ -15,6 +15,19 @@ use crate::{
     },
 };
 
+// The most that a hash string may ask of one call: a string that asks for more
+// is refused with EINVAL. The time of each limit stays within that of $6$ with
+// its 9,999,999 rounds, and the memory within the heap of a process.
+
+/// Iterations of $8$ (PBKDF2-SHA256).
+const PBKDF2_ITERATIONS: u32 = 9_999_999;
+/// Bytes of the work memory of $7$ (scrypt) and $argon2.
+const WORK_MEMORY: u64 = 20 << 20;
+/// N * r * p of $7$: the default of scrypt (N 2^14, r 8, p 1) is 2^17.
+const SCRYPT_WORK: u64 = 1 << 22;
+/// Kibibytes times passes of $argon2.
+const ARGON2_WORK: u64 = 1 << 19;
+
 mod argon2;
 mod blowfish;
 mod md5;

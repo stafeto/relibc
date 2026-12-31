@@ -1,4 +1,4 @@
-use super::gen_salt;
+use super::{PBKDF2_ITERATIONS, gen_salt};
 use alloc::string::{String, ToString};
 use base64ct::{Base64Bcrypt, Encoding};
 use core::str;
@@ -49,6 +49,9 @@ pub fn crypt_pbkdf2(passw: &[u8], setting: &str) -> Option<String> {
         };
 
         let iter = u32::from_str_radix(iter_str, 16).ok()?;
+        if iter > PBKDF2_ITERATIONS {
+            return None;
+        }
         let mut buffer = [0u8; 32];
         pbkdf2_hmac::<Sha256>(passw, actual_salt.as_bytes(), iter, &mut buffer);
 
