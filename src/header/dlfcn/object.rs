@@ -58,9 +58,7 @@ unsafe fn in_object(addr: usize, headers: &[Elf64_Phdr], name: *mut c_char) -> O
             .iter()
             .filter(|header| header.p_type as usize == PT_LOAD)
     };
-    loads().find(|header| {
-        addr.wrapping_sub(header.p_vaddr as usize) < header.p_memsz as usize
-    })?;
+    loads().find(|header| addr.wrapping_sub(header.p_vaddr as usize) < header.p_memsz as usize)?;
     let lowest = loads().map(|header| header.p_vaddr as usize).min()?;
     // SAFETY: the object's own tables.
     let symbol = unsafe { nearest(addr, headers) };

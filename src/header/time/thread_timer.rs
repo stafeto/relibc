@@ -57,10 +57,7 @@ use crate::{
         Pal, Sys,
         types::{c_int, c_void, clockid_t, pthread_attr_t, pthread_t, timer_t},
     },
-    sync::{
-        Mutex, futex_wait, futex_wake,
-        section::SectionGuard,
-    },
+    sync::{Mutex, futex_wait, futex_wake, section::SectionGuard},
 };
 
 /// For stafeto's probes, which no shipped library has:
@@ -414,8 +411,8 @@ fn settled(id: timer_t) -> SectionGuard<'static, Table> {
     loop {
         let seen = FIRED.load(Ordering::SeqCst);
         let mut table = timers();
-        let waits = find(&mut table, id)
-            .is_some_and(|(timer, _)| timer.firing.load(Ordering::Acquire));
+        let waits =
+            find(&mut table, id).is_some_and(|(timer, _)| timer.firing.load(Ordering::Acquire));
         if !waits {
             return table;
         }
@@ -466,10 +463,9 @@ extern "C" fn helper(arg: *mut c_void) -> *mut c_void {
                     // in the service; a SIGEV_THREAD notice allocates, and a
                     // call of a handler may not wait for that.
                     #[cfg(not(feature = "break-timer-firing"))]
-                    timer.firing.store(
-                        timer.remote.load(Ordering::Acquire) != 0,
-                        Ordering::Release,
-                    );
+                    timer
+                        .firing
+                        .store(timer.remote.load(Ordering::Acquire) != 0, Ordering::Release);
                     if timer.event.sigev_notify != SIGEV_THREAD {
                         inner.overrun = 0;
                     }

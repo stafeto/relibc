@@ -232,9 +232,8 @@ enum Verdict {
 /// name itself and of the names a chain of CNAME records leads to.
 fn owned(mut answers: Vec<DnsAnswer>, name: &str) -> Vec<DnsAnswer> {
     let mut names = vec![name.to_string()];
-    let owns = |names: &[String], owner: &str| {
-        names.iter().any(|name| name.eq_ignore_ascii_case(owner))
-    };
+    let owns =
+        |names: &[String], owner: &str| names.iter().any(|name| name.eq_ignore_ascii_case(owner));
     let mut grew = true;
     while grew && names.len() <= MAX_ALIASES {
         grew = false;
@@ -257,14 +256,7 @@ fn owned(mut answers: Vec<DnsAnswer>, name: &str) -> Vec<DnsAnswer> {
 /// Checks a datagram against the question (RFC 1035, 4.1.1; RFC 5452, 9.1):
 /// the sender (one of `servers`, those asked so far), the transaction number,
 /// the QR bit and the question. The records given are those of the question.
-fn judge(
-    reply: &[u8],
-    from: &[u8],
-    servers: &[u32],
-    id: u16,
-    name: &str,
-    q_type: u16,
-) -> Verdict {
+fn judge(reply: &[u8], from: &[u8], servers: &[u32], id: u16, name: &str, q_type: u16) -> Verdict {
     if reply.len() < 12 || from.len() < size_of::<sockaddr_in>() {
         return Verdict::Discard;
     }
