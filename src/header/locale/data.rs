@@ -245,6 +245,20 @@ impl GlobalLocaleData {
         r
     }
 
+    /// The name of LC_ALL from the names of the categories: the one name when
+    /// all agree, else the names in the order of the categories with ';'
+    /// between them (the form of musl).
+    pub fn join_names(&mut self) {
+        let each = &self.names[..LC_ALL as usize];
+        let joined = if each.iter().all(|name| *name == each[0]) {
+            each[0].clone()
+        } else {
+            let bytes: Vec<&[u8]> = each.iter().map(|name| name.to_bytes()).collect();
+            CString::new(bytes.join(&b';')).expect("the names hold no NUL byte")
+        };
+        self.names[LC_ALL as usize] = joined;
+    }
+
     pub fn get_name(&self, category: i32) -> Option<&CString> {
         self.names
             .get(usize::try_from(category).expect("all category constants are positive"))

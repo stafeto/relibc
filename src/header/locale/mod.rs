@@ -2,7 +2,7 @@
 //!
 //! See <https://pubs.opengroup.org/onlinepubs/9799919799/basedefs/locale.h.html>.
 
-use alloc::{boxed::Box, ffi::CString, string::String};
+use alloc::{boxed::Box, ffi::CString, string::String, vec::Vec};
 use core::{ptr, str::FromStr};
 
 use crate::{
@@ -73,6 +73,19 @@ pub(crate) fn ctype_is_utf8() -> bool {
     }
 }
 
+/// Whether the encoding of the locale object `locale` is UTF-8.
+pub(crate) fn is_utf8(locale: locale_t) -> bool {
+    if locale == LC_GLOBAL_LOCALE || locale.is_null() {
+        // SAFETY: the global locale is set once and never null again.
+        unsafe { GLOBAL_LOCALE.as_ref() }
+            .and_then(|global| global.get_name(LC_CTYPE))
+            .is_some_and(|name| !matches!(name.to_bytes(), b"C" | b"POSIX"))
+    } else {
+        // SAFETY: a locale object of newlocale or duplocale.
+        unsafe { (*locale.cast::<LocaleData>()).utf8 }
+    }
+}
+
 fn is_posix_locale_name(name: &str) -> bool {
     matches!(
         name,
@@ -99,32 +112,48 @@ pub unsafe extern "C" fn setlocale(category: c_int, locale: *const c_char) -> *m
     }
 
     let name = unsafe { CStr::from_ptr(locale).to_str().unwrap_or("C") };
-    // "" names the locale of the environment: LC_ALL, then LC_<category>,
-    // then LANG, and "C" when none of them is set and non-empty.
-    let from_environment = name.is_empty();
-    let resolved = if from_environment {
-        environment_locale_name(category)
+    // The name of each category that the call names. "" is the locale of the
+    // environment: LC_ALL, then LC_<category>, then LANG. A name of LC_ALL
+    // with six parts separated by ';' is the string that a query gave.
+    let parts: Vec<&str> = name.split(';').collect();
+    let categories = if category == LC_ALL {
+        0..LC_ALL
+    } else if (0..LC_ALL).contains(&category) {
+        category..category + 1
     } else {
-        String::from(name)
+        return ptr::null_mut();
     };
-    let name = resolved.as_str();
-
-    match locale_for_name(name, from_environment) {
-        Ok(loc_ptr) => {
-            global.data.copy_category(&loc_ptr, category);
-            if category == LC_ALL {
-                // LC_ALL names every category (LC_CTYPE decides the encoding).
-                for each in 0..LC_ALL {
-                    global.set_name(each, CString::from_str(name).unwrap());
-                }
-            }
-            let Some(name) = global.set_name(category, CString::from_str(name).unwrap()) else {
-                return ptr::null_mut();
-            };
-            name.as_ptr().cast_mut()
-        }
-        Err(_) => ptr::null_mut(),
+    if parts.len() != 1 && (category != LC_ALL || parts.len() != LC_ALL as usize) {
+        return ptr::null_mut();
     }
+    let from_environment = name.is_empty();
+    // Every locale is loaded before the first change, so that a name with no
+    // data changes nothing.
+    let mut loaded = Vec::new();
+    for each in categories {
+        let name = if from_environment {
+            environment_locale_name(each)
+        } else {
+            String::from(parts[if parts.len() == 1 { 0 } else { each as usize }])
+        };
+        let Ok(data) = locale_for_name(&name, from_environment) else {
+            return ptr::null_mut();
+        };
+        loaded.push((each, name, data));
+    }
+    for (each, name, data) in loaded {
+        if each == LC_CTYPE {
+            global.data.name = data.name.clone();
+            global.data.utf8 = data.utf8;
+        }
+        global.data.copy_category(&data, each);
+        global.set_name(each, CString::from_str(&name).unwrap());
+    }
+    global.join_names();
+    let Some(name) = global.get_name(category) else {
+        return ptr::null_mut();
+    };
+    name.as_ptr().cast_mut()
 }
 
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/uselocale.html>.

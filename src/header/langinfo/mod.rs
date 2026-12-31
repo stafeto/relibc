@@ -286,9 +286,19 @@ fn table_index(item: nl_item) -> Option<usize> {
 /// - Compatibility requires mutable pointer to be returned, but it should not be mutated!
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nl_langinfo(item: nl_item) -> *mut c_char {
+    lookup(item, crate::header::locale::ctype_is_utf8())
+}
+
+/// The string of `item` for a locale whose encoding is UTF-8 or the
+/// single-byte one of the C locale, which musl names "ASCII".
+fn lookup(item: nl_item, utf8: bool) -> *mut c_char {
     // Validate the item and perform the lookup
     let ptr = if let Some(index) = table_index(item) {
-        STRING_TABLE[index].as_ptr().cast::<c_char>()
+        if index == 0 && !utf8 {
+            c"ASCII".as_ptr().cast::<c_char>()
+        } else {
+            STRING_TABLE[index].as_ptr().cast::<c_char>()
+        }
     } else {
         // Return a pointer to an empty string if the item is invalid
         c"".as_ptr().cast::<c_char>()
@@ -306,6 +316,6 @@ pub unsafe extern "C" fn nl_langinfo(item: nl_item) -> *mut c_char {
 /// - Returns a pointer to a null-terminated string, or an empty string if the item is invalid.
 /// - Compatibility requires mutable pointer to be returned, but it should not be mutated!
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nl_langinfo_l(item: nl_item, _loc: locale_t) -> *mut c_char {
-    unsafe { nl_langinfo(item) }
+pub unsafe extern "C" fn nl_langinfo_l(item: nl_item, loc: locale_t) -> *mut c_char {
+    lookup(item, crate::header::locale::is_utf8(loc))
 }
