@@ -3,12 +3,15 @@
 //! Non-POSIX, see <https://www.man7.org/linux/man-pages/man3/crypt.3.html>.
 
 use ::scrypt::password_hash::{Salt, SaltString};
-use alloc::string::{String, ToString};
+use alloc::{
+    string::{String, ToString},
+    vec::Vec,
+};
 use core::{cell::Cell, ptr};
 
 use crate::{
     c_str::CStr,
-    header::errno::{EINVAL, ENOSYS},
+    header::errno::{EINVAL, ENOMEM, ENOSYS},
     platform::{
         self,
         types::{c_char, c_int},
@@ -27,6 +30,25 @@ const WORK_MEMORY: u64 = 20 << 20;
 const SCRYPT_WORK: u64 = 1 << 22;
 /// Kibibytes times passes of $argon2.
 const ARGON2_WORK: u64 = 1 << 19;
+
+/// Set when the process has no room for the work memory of a hash, so that
+/// `crypt_r` reports ENOMEM.
+#[thread_local]
+static NO_MEMORY: Cell<bool> = Cell::new(false);
+
+/// Whether the heap gives `bytes` at once. The hashes of $7$ and $argon2
+/// allocate their work memory with no way to fail: a request the process
+/// cannot meet would end it.
+fn room_for(bytes: u64) -> bool {
+    let mut room: Vec<u8> = Vec::new();
+    let given = usize::try_from(bytes).is_ok_and(|bytes| room.try_reserve_exact(bytes).is_ok());
+    // The allocation is made: the compiler keeps a pointer that is looked at.
+    core::hint::black_box(room.as_ptr());
+    if !given {
+        NO_MEMORY.set(true);
+    }
+    given
+}
 
 mod argon2;
 mod blowfish;
@@ -94,6 +116,7 @@ pub unsafe extern "C" fn crypt_r(
     data: *mut crypt_data,
 ) -> *mut c_char {
     NO_ENTROPY.set(false);
+    NO_MEMORY.set(false);
     if unsafe { (*data).initialized } == 0 {
         unsafe { *data = crypt_data::new() };
     }
@@ -160,7 +183,13 @@ pub unsafe extern "C" fn crypt_r(
             dst
         }
     } else {
-        platform::ERRNO.set(if NO_ENTROPY.get() { ENOSYS } else { EINVAL });
+        platform::ERRNO.set(if NO_ENTROPY.get() {
+            ENOSYS
+        } else if NO_MEMORY.get() {
+            ENOMEM
+        } else {
+            EINVAL
+        });
         ptr::null_mut()
     }
 }

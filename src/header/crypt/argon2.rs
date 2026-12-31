@@ -1,4 +1,4 @@
-use super::{ARGON2_WORK, WORK_MEMORY};
+use super::{ARGON2_WORK, WORK_MEMORY, room_for};
 use alloc::string::{String, ToString};
 use argon2::{
     Argon2, Params,
@@ -12,6 +12,9 @@ pub fn crypt_argon2(key: &[u8], setting: &str) -> Option<String> {
     if kibibytes * 1024 > WORK_MEMORY
         || kibibytes.saturating_mul(u64::from(params.t_cost())) > ARGON2_WORK
     {
+        return None;
+    }
+    if !room_for(kibibytes * 1024) {
         return None;
     }
     let argon2 = Argon2::default();

@@ -1,4 +1,4 @@
-use super::{SCRYPT_WORK, WORK_MEMORY, gen_salt};
+use super::{SCRYPT_WORK, WORK_MEMORY, gen_salt, room_for};
 use crate::platform::types::{c_uchar, c_uint};
 use alloc::string::{String, ToString};
 use base64ct::{Base64Bcrypt, Encoding};
@@ -62,15 +62,24 @@ fn read_setting(setting: &str) -> Option<(c_uchar, c_uint, c_uint, String)> {
     Some((nlog2, r, p, actual_salt))
 }
 
-/// Whether the cost 2^`nlog2`, `r`, `p` stays within the limits: the memory is
-/// 128 * r * (N + p) bytes and the time grows as N * r * p.
+/// The bytes of the work memory of the cost 2^`nlog2`, `r`, `p`:
+/// 128 * r * (N + p), saturating.
+fn work_memory(nlog2: c_uchar, r: c_uint, p: c_uint) -> u64 {
+    1u64.checked_shl(u32::from(nlog2))
+        .unwrap_or(u64::MAX)
+        .saturating_add(u64::from(p))
+        .saturating_mul(u64::from(r))
+        .saturating_mul(128)
+}
+
+/// Whether the cost 2^`nlog2`, `r`, `p` stays within the limits: of the work
+/// memory, and of the time, which grows as N * r * p.
 fn within_limits(nlog2: c_uchar, r: c_uint, p: c_uint) -> bool {
     let Some(n) = 1u64.checked_shl(u32::from(nlog2)) else {
         return false;
     };
-    let (r, p) = (u64::from(r), u64::from(p));
-    let memory = n.saturating_add(p).saturating_mul(r).saturating_mul(128);
-    memory <= WORK_MEMORY && n.saturating_mul(r).saturating_mul(p) <= SCRYPT_WORK
+    work_memory(nlog2, r, p) <= WORK_MEMORY
+        && n.saturating_mul(u64::from(r)).saturating_mul(u64::from(p)) <= SCRYPT_WORK
 }
 
 /// Performs Scrypt key derivation on a given password with a specific setting.
@@ -110,7 +119,7 @@ pub fn crypt_scrypt(passw: &[u8], setting: &str) -> Option<String> {
     }
 
     let (nlog2, r, p, salt) = read_setting(&setting[3..])?;
-    if !within_limits(nlog2, r, p) {
+    if !within_limits(nlog2, r, p) || !room_for(work_memory(nlog2, r, p)) {
         return None;
     }
 
