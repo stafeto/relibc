@@ -58,7 +58,7 @@ use crate::{
         types::{c_int, c_void, clockid_t, pthread_attr_t, pthread_t, timer_t},
     },
     sync::{
-        Mutex, futex_wait,
+        Mutex, futex_wait, futex_wake,
         section::SectionGuard,
     },
 };
@@ -68,12 +68,29 @@ use crate::{
 /// timers, and `stafeto_probe_timer_hold` has the next `timer_settime` or
 /// `timer_gettime` on one run a function with that lock free:
 /// `timer_settime` between reading its clock and its hold, `timer_gettime`
-/// between its hold and reading the clock.
+/// between its hold and reading the clock. `stafeto_probe_timer_gap` has the
+/// helper run a function once between the disarm of a one-shot timer and the
+/// signal of its expiry.
 #[cfg(feature = "probe-timer-hold")]
 mod probe {
     use core::sync::atomic::{AtomicUsize, Ordering};
 
     static HOLD: AtomicUsize = AtomicUsize::new(0);
+    static GAP: AtomicUsize = AtomicUsize::new(0);
+
+    /// cbindgen:ignore
+    #[unsafe(no_mangle)]
+    pub extern "C" fn stafeto_probe_timer_gap(run: extern "C" fn()) {
+        GAP.store(run as usize, Ordering::Release);
+    }
+
+    pub(super) fn gap() {
+        let run = GAP.swap(0, Ordering::AcqRel);
+        if run != 0 {
+            let run = unsafe { core::mem::transmute::<usize, extern "C" fn()>(run) };
+            run();
+        }
+    }
 
     /// cbindgen:ignore
     #[unsafe(no_mangle)]
@@ -136,6 +153,10 @@ struct Timer {
     inner: UnsafeCell<Inner>,
     /// The `timer_t` of the place in the service, 0 when the timer has none.
     remote: AtomicUsize,
+    /// The helper has disarmed this one-shot timer and its signal does not
+    /// exist yet. Set under the lock of the timers. A read or a setting waits
+    /// for the signal, so that no call shows the expiry before it.
+    firing: AtomicBool,
     /// Counts the settings of the timer: an expiry counted under an old one
     /// gives no notice.
     epoch: AtomicU32,
@@ -237,6 +258,10 @@ fn valid(at: &timespec) -> bool {
 
 /// The thread timers a process may have at once.
 const PLACES: usize = 128;
+
+/// Counts the signals of one-shot timers that the helpers have given; a call
+/// that waits for one sleeps on it (`Timer::firing`).
+static FIRED: AtomicU32 = AtomicU32::new(0);
 
 /// The addresses of the timers that exist (made, not yet freed by their
 /// helper), 0 for a free place. Its lock is the one lock of the thread
@@ -374,6 +399,31 @@ fn give(timer: &Timer, seen: u32, count: u64) {
     }
 }
 
+/// The helper is done with the expiry of a one-shot timer: the calls that
+/// wait for its signal go on.
+fn fired(timer: &Timer) {
+    if timer.firing.swap(false, Ordering::AcqRel) {
+        FIRED.fetch_add(1, Ordering::SeqCst);
+        futex_wake(&FIRED, i32::MAX);
+    }
+}
+
+/// The hold of the lock of the timers for a call that reads or sets the timer
+/// `id`: it comes once no signal of an expiry of the timer is on its way.
+fn settled(id: timer_t) -> SectionGuard<'static, Table> {
+    loop {
+        let seen = FIRED.load(Ordering::SeqCst);
+        let mut table = timers();
+        let waits = find(&mut table, id)
+            .is_some_and(|(timer, _)| timer.firing.load(Ordering::Acquire));
+        if !waits {
+            return table;
+        }
+        drop(table);
+        futex_wait(&FIRED, seen, None);
+    }
+}
+
 extern "C" fn helper(arg: *mut c_void) -> *mut c_void {
     let mut set = MaybeUninit::<sigset_t>::uninit();
     unsafe {
@@ -412,16 +462,27 @@ extern "C" fn helper(arg: *mut c_void) -> *mut c_void {
                     missed.saturating_add(1)
                 } else {
                     inner.armed = false;
+                    // A SIGEV_THREAD notice allocates, and a call of a handler
+                    // may not wait for that.
+                    #[cfg(not(feature = "break-timer-firing"))]
+                    timer.firing.store(
+                        timer.event.sigev_notify == SIGEV_SIGNAL && timer.event.sigev_signo != 0
+                            || timer.remote.load(Ordering::Acquire) != 0,
+                        Ordering::Release,
+                    );
                     if timer.event.sigev_notify != SIGEV_THREAD {
                         inner.overrun = 0;
                     }
                     1
                 };
                 drop(table);
+                #[cfg(feature = "probe-timer-hold")]
+                probe::gap();
                 // A new setting made since the count was taken (it raised
                 // the epoch under the lock) ends the expiry of the old: no
                 // notice of the old setting comes after the new one.
                 if timer.epoch.load(Ordering::SeqCst) != seen {
+                    fired(timer);
                     continue;
                 }
                 let remote = timer.remote.load(Ordering::Acquire);
@@ -432,6 +493,7 @@ extern "C" fn helper(arg: *mut c_void) -> *mut c_void {
                 } else {
                     unsafe { aio::notify_event(&timer.event) };
                 }
+                fired(timer);
                 continue;
             }
             if waiting && clocks.mono >= inner.held {
@@ -500,6 +562,7 @@ pub fn create(clock: clockid_t, event: &sigevent) -> Result<timer_t, Errno> {
             held: 0,
         }),
         remote: AtomicUsize::new(0),
+        firing: AtomicBool::new(false),
         epoch: AtomicU32::new(0),
         gone: AtomicBool::new(false),
         notices: Arc::new(aio::Notices::default()),
@@ -640,7 +703,7 @@ fn base_of(id: timer_t) -> Option<u64> {
 
 pub fn gettime(id: timer_t) -> Option<itimerspec> {
     let shown = {
-        let mut table = timers();
+        let mut table = settled(id);
         let (timer, inner) = find(&mut table, id)?;
         Shown::copy(timer, inner)
     };
@@ -691,7 +754,7 @@ pub fn settime(
     let base = base_of(id)?;
     #[cfg(feature = "probe-timer-hold")]
     probe::held();
-    let mut table = timers();
+    let mut table = settled(id);
     let Some((timer, inner)) = find(&mut table, id) else {
         // Deleted, perhaps since the clock was read.
         #[cfg(feature = "break-timer-gone")]

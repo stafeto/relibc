@@ -157,6 +157,8 @@ probe-timer-hold = []
 # between its two holds of the lock; that lock is taken with no section.
 break-timer-gone = []
 break-timer-section = []
+# A one-shot thread timer reads as expired before its signal exists.
+break-timer-firing = []
 
 [profile.dev]
 panic = "abort"
