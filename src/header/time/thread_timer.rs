@@ -462,12 +462,12 @@ extern "C" fn helper(arg: *mut c_void) -> *mut c_void {
                     missed.saturating_add(1)
                 } else {
                     inner.armed = false;
-                    // A SIGEV_THREAD notice allocates, and a call of a handler
-                    // may not wait for that.
+                    // A timer of this module sends a signal through its place
+                    // in the service; a SIGEV_THREAD notice allocates, and a
+                    // call of a handler may not wait for that.
                     #[cfg(not(feature = "break-timer-firing"))]
                     timer.firing.store(
-                        timer.event.sigev_notify == SIGEV_SIGNAL && timer.event.sigev_signo != 0
-                            || timer.remote.load(Ordering::Acquire) != 0,
+                        timer.remote.load(Ordering::Acquire) != 0,
                         Ordering::Release,
                     );
                     if timer.event.sigev_notify != SIGEV_THREAD {
