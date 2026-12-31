@@ -98,15 +98,12 @@ int settimeofday(const struct timeval *tv, const void *tz) {
     return clock_settime(0, &ts);
 }
 
-/* wait3: waitpid for any child; no resource usage is accounted, so the
- * usage record is zeros. */
-int waitpid(int pid, int *status, int options);
+/* wait3: wait4 for any child. */
+int wait4(int pid, int *status, int options, void *rusage);
 void *memset(void *d, int c, size_t n);
 
 int wait3(int *status, int options, void *rusage) {
-    if (rusage)
-        memset(rusage, 0, 144);
-    return waitpid(-1, status, options);
+    return wait4(-1, status, options, rusage);
 }
 
 /* sysinfo: the time since boot from the monotonic clock; the other figures

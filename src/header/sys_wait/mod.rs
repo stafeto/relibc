@@ -4,8 +4,13 @@
 
 use crate::{
     error::ResultExt,
+    header::{
+        signal::siginfo_t,
+        sys_resource::{RUSAGE_CHILDREN, rusage},
+        bits_timeval::timeval,
+        unistd::getpgrp,
+    },
     out::Out,
-    header::signal::siginfo_t,
     platform::{
         Pal, Sys,
         types::{c_int, id_t, pid_t},
@@ -102,20 +107,76 @@ pub unsafe extern "C" fn waitpid(pid: pid_t, stat_loc: *mut c_int, options: c_in
     Sys::waitpid(pid, unsafe { Out::nullable(stat_loc) }, options).or_minus_one_errno()
 }
 
-/// Non-POSIX (BSD), see <https://www.man7.org/linux/man-pages/man2/wait4.2.html>. The system
-/// does not report the resources of a child through this call: a non-null `rusage` fails with
-/// `ENOSYS` (use `getrusage` with `RUSAGE_CHILDREN`).
+/// Non-POSIX (BSD), see <https://www.man7.org/linux/man-pages/man2/wait4.2.html>: `waitpid`
+/// that fills `rusage` with the processor times of the child. `wait3` is this call for any
+/// child. The times are the growth of the times of the waited-for children
+/// (`getrusage(RUSAGE_CHILDREN)`) across the reap, so they hold the child's own waited-for
+/// children too; a child that another thread reaps within the reap is counted as well. The
+/// other fields are zero.
 /// cbindgen:ignore
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn wait4(
     pid: pid_t,
     stat_loc: *mut c_int,
     options: c_int,
-    rusage: *mut crate::header::sys_resource::rusage,
+    usage: *mut rusage,
 ) -> pid_t {
-    if !rusage.is_null() {
-        crate::platform::ERRNO.set(crate::header::errno::ENOSYS);
-        return -1;
+    if usage.is_null() {
+        return unsafe { waitpid(pid, stat_loc, options) };
     }
-    unsafe { waitpid(pid, stat_loc, options) }
+    let (idtype, id) = match pid {
+        -1 => (P_ALL, 0),
+        0 => (P_PGID, unsafe { getpgrp() }),
+        pid if pid < 0 => (P_PGID, pid.wrapping_neg()),
+        pid => (P_PID, pid),
+    };
+    let mut wanted = WEXITED | (options & (WNOHANG | WCONTINUED)) | WNOWAIT;
+    if options & WUNTRACED != 0 {
+        wanted |= WSTOPPED;
+    }
+    loop {
+        // Wait without the reap, so that the two readings of the times stand
+        // close around it.
+        // SAFETY: every field of siginfo_t is a number or a pointer.
+        let mut info: siginfo_t = unsafe { core::mem::zeroed() };
+        if unsafe { waitid(idtype, id as id_t, &mut info, wanted) } != 0 {
+            return -1;
+        }
+        let child = unsafe { info._sifields.__si_common.si_pid };
+        if child == 0 {
+            return 0;
+        }
+        let before = children_usage();
+        let status = unsafe { waitpid(child, stat_loc, options | WNOHANG) };
+        if status == 0 {
+            // Another thread took the report.
+            continue;
+        }
+        if status > 0 {
+            let after = children_usage();
+            // SAFETY: the caller's record; every field of rusage is a number.
+            unsafe {
+                usage.write(core::mem::zeroed());
+                (*usage).ru_utime = difference(&after.ru_utime, &before.ru_utime);
+                (*usage).ru_stime = difference(&after.ru_stime, &before.ru_stime);
+            }
+        }
+        return status;
+    }
+}
+
+fn children_usage() -> rusage {
+    // SAFETY: every field of rusage is a number: zero is a value.
+    let mut usage: rusage = unsafe { core::mem::zeroed() };
+    let _ = Sys::getrusage(RUSAGE_CHILDREN, Out::from_mut(&mut usage));
+    usage
+}
+
+fn difference(after: &timeval, before: &timeval) -> timeval {
+    let micros = |time: &timeval| i64::from(time.tv_sec) * 1_000_000 + i64::from(time.tv_usec);
+    let left = micros(after).saturating_sub(micros(before)).max(0);
+    timeval {
+        tv_sec: (left / 1_000_000) as _,
+        tv_usec: (left % 1_000_000) as _,
+    }
 }
