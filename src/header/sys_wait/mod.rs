@@ -126,7 +126,7 @@ pub unsafe extern "C" fn wait4(
     }
     let (idtype, id) = match pid {
         -1 => (P_ALL, 0),
-        0 => (P_PGID, unsafe { getpgrp() }),
+        0 => (P_PGID, getpgrp()),
         pid if pid < 0 => (P_PGID, pid.wrapping_neg()),
         pid => (P_PID, pid),
     };
