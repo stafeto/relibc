@@ -392,9 +392,13 @@ pub unsafe extern "C" fn fexecve(
 
 /// Runs `/bin/sh` on `script` with the arguments of `argv` after the first.
 /// Returns, with errno, only when the shell cannot run.
-unsafe fn exec_as_script(script: *const c_char, argv: *const *mut c_char) {
+unsafe fn exec_as_script(
+    script: *const c_char,
+    argv: *const *mut c_char,
+    envp: *const *mut c_char,
+) {
     let list = unsafe { path::shell_argv(script, argv) };
-    unsafe { execv(path::SHELL.as_ptr(), list.as_ptr()) };
+    unsafe { execve(path::SHELL.as_ptr(), list.as_ptr(), envp) };
     // No shell in the image: the answer stays ENOEXEC.
     if platform::ERRNO.get() == errno::ENOENT {
         platform::ERRNO.set(errno::ENOEXEC);
@@ -404,13 +408,23 @@ unsafe fn exec_as_script(script: *const c_char, argv: *const *mut c_char) {
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/exec.html>.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn execvp(file: *const c_char, argv: *const *mut c_char) -> c_int {
+    unsafe { exec_search(file, argv, platform::environ) }
+}
+
+/// `execvp` with the environment `envp` for the new program. The search reads
+/// the `PATH` of the caller's environment, which stays as it is.
+unsafe fn exec_search(
+    file: *const c_char,
+    argv: *const *mut c_char,
+    envp: *const *mut c_char,
+) -> c_int {
     let file = unsafe { CStr::from_ptr(file) };
     let file_bytes = file.to_bytes();
 
     if file_bytes.contains(&b'/') || (cfg!(target_os = "redox") && file_bytes.contains(&b':')) {
-        let status = unsafe { execv(file.as_ptr(), argv) };
+        let status = unsafe { execve(file.as_ptr(), argv, envp) };
         if cfg!(stafeto) && platform::ERRNO.get() == errno::ENOEXEC {
-            unsafe { exec_as_script(file.as_ptr(), argv) };
+            unsafe { exec_as_script(file.as_ptr(), argv, envp) };
         }
         status
     } else {
@@ -430,11 +444,11 @@ pub unsafe extern "C" fn execvp(file: *const c_char, argv: *const *mut c_char) -
                 // SAFETY: CStr::from_ptr().to_bytes() always stop at null, no need to check again
                 let program_c =
                     unsafe { CStr::from_bytes_with_nul_unchecked(program_buf.as_slice()) };
-                unsafe { execv(program_c.as_ptr(), argv) };
+                unsafe { execve(program_c.as_ptr(), argv, envp) };
                 if cfg!(stafeto) && platform::ERRNO.get() == errno::ENOEXEC {
                     // A file that is no program runs as input of the shell
                     // (XSH exec): `sh file args`.
-                    unsafe { exec_as_script(program_c.as_ptr(), argv) };
+                    unsafe { exec_as_script(program_c.as_ptr(), argv, envp) };
                     // The shell did not run: the search ends here with that
                     // answer, no other file of the name is tried.
                     error = platform::ERRNO.get();
@@ -1734,20 +1748,14 @@ pub unsafe extern "C" fn copy_file_range(
 }
 
 /// Non-POSIX (GNU), see <https://www.man7.org/linux/man-pages/man3/exec.3.html>: `execvp` with
-/// the environment `envp`.
+/// the environment `envp`. The search reads the caller's `PATH`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn execvpe(
     file: *const c_char,
     argv: *const *mut c_char,
     envp: *const *mut c_char,
 ) -> c_int {
-    let saved = unsafe { platform::environ };
-    unsafe { platform::environ = envp.cast_mut() };
-    let status = unsafe { execvp(file, argv) };
-    let error = platform::ERRNO.get();
-    unsafe { platform::environ = saved };
-    platform::ERRNO.set(error);
-    status
+    unsafe { exec_search(file, argv, envp) }
 }
 
 /// Non-POSIX (Linux), see <https://www.man7.org/linux/man-pages/man2/gettid.2.html>.
