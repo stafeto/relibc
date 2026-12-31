@@ -520,8 +520,8 @@ pub struct Elf32_Dyn {
 
 #[repr(C)]
 pub union Elf64_Dyn_Union {
-    d_val: Elf64_Xword,
-    d_ptr: Elf64_Addr,
+    pub(crate) d_val: Elf64_Xword,
+    pub(crate) d_ptr: Elf64_Addr,
 }
 
 /// See <https://www.man7.org/linux/man-pages/man5/elf.5.html>.

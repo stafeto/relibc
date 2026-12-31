@@ -68,7 +68,11 @@ mod fixed {
     pub const NO_NAME: &core::ffi::CStr = c"dlsym: no symbol name";
     pub const NO_HANDLE: &core::ffi::CStr = c"not a handle that dlopen gave";
     pub const NO_MODE: &core::ffi::CStr = c"dlopen: the mode has neither RTLD_LAZY nor RTLD_NOW";
+    pub const NO_ADDRESS: &core::ffi::CStr = c"dladdr: no object holds the address";
 }
+
+#[cfg(stafeto)]
+mod object;
 
 #[thread_local]
 static ERROR: AtomicUsize = AtomicUsize::new(0);
@@ -96,9 +100,24 @@ pub struct Dl_info_t {
 pub type Dl_info = Dl_info_t;
 
 /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/dladdr.html>.
+///
+/// stafeto: the objects are the program and libc.so, and the names are those
+/// of their dynamic symbol tables. A static program has no such table: the
+/// symbol name and address are null.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn dladdr(_addr: *const c_void, info: *mut Dl_info_t) -> c_int {
-    //TODO
+pub unsafe extern "C" fn dladdr(addr: *const c_void, info: *mut Dl_info_t) -> c_int {
+    #[cfg(stafeto)]
+    {
+        if let Some(found) = unsafe { object::find(addr as usize) } {
+            // SAFETY: the caller's record.
+            unsafe { info.write(found) };
+            return 1;
+        }
+        ERROR.store(fixed::NO_ADDRESS.as_ptr() as usize, Ordering::SeqCst);
+    }
+    #[cfg(not(stafeto))]
+    let _ = addr;
+    // SAFETY: the caller's record.
     unsafe {
         (*info).dli_fname = ptr::null();
         (*info).dli_fbase = ptr::null_mut();
@@ -183,8 +202,10 @@ pub unsafe extern "C" fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *m
         };
         let program = (&raw const fixed::PROGRAM).cast_mut().cast::<c_void>();
         // RTLD_NEXT (musl's ((void *)-1)) wants the definition after the
-        // caller's, which a search of the global scope cannot tell apart.
-        if !handle.is_null() && handle != program {
+        // caller's. The objects are the program and libc.so, and the program
+        // is the caller: libc.so is searched alone.
+        let next = handle as isize == -1;
+        if !next && !handle.is_null() && handle != program {
             ERROR.store(fixed::NO_HANDLE.as_ptr() as usize, Ordering::SeqCst);
             return ptr::null_mut();
         }
@@ -195,10 +216,10 @@ pub unsafe extern "C" fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *m
         let value = |key: usize| getauxval(key as _) as usize;
         // SAFETY: `symbol` is the caller's NUL-terminated name; the layer
         // reads the tables of the two modules the loader placed.
-        let found =
-            unsafe {
-                crate::platform::sys::dlsym_global(symbol, value(AT_PHDR), value(AT_PHNUM), value(AT_BASE))
-            };
+        let found = unsafe {
+            let headers = if next { 0 } else { value(AT_PHDR) };
+            crate::platform::sys::dlsym_global(symbol, headers, value(AT_PHNUM), value(AT_BASE))
+        };
         if found == 0 {
             ERROR.store(fixed::NO_SYMBOL.as_ptr() as usize, Ordering::SeqCst);
         }
