@@ -336,120 +336,127 @@ fn enter(path: &[u8], flags: c_int, errfunc: GlobErrorFunc) -> Result<bool, c_in
 }
 
 /// Adds to `found` the matches of `expr`, which begins with no slash, below the directory `dir`:
-/// empty for the current one, else ending in a slash.
+/// empty for the current one, else ending in a slash. Components with no special character are
+/// walked in a loop; only a wildcard component goes one call deeper, so that a pattern of many "."
+/// components takes no more of the stack than a short one.
 fn inner_glob(
     dir: &[u8],
-    expr: &[u8],
+    mut expr: &[u8],
     flags: c_int,
     errfunc: GlobErrorFunc,
     found: &mut Vec<CString>,
 ) -> Result<(), c_int> {
-    // A pattern of "." components goes one call deeper for each, with no lookup between.
-    if dir.len() >= PATH_MAX {
-        let path = c_string(dir);
-        return report(&CStr::borrow(&path), ENAMETOOLONG, flags, errfunc);
-    }
-
-    // The first component ends at the first '/' that no backslash escapes. A backslash is an
-    // ordinary character in brackets.
-    let mut in_bracket = false;
-    let mut escaped = false;
-    let mut end = expr.len();
-
-    for (at, &ch) in expr.iter().enumerate() {
-        if ch == b'/' && !escaped {
-            end = at;
-            break;
+    let mut dir = dir.to_vec();
+    loop {
+        // The walk ends where the path passes PATH_MAX.
+        if dir.len() >= PATH_MAX {
+            let path = c_string(&dir);
+            return report(&CStr::borrow(&path), ENAMETOOLONG, flags, errfunc);
         }
 
-        if ch == b'[' && !escaped {
-            in_bracket = true;
-        } else if ch == b']' {
-            in_bracket = false;
-        }
+        // The first component ends at the first '/' that no backslash escapes. A backslash is an
+        // ordinary character in brackets.
+        let mut in_bracket = false;
+        let mut escaped = false;
+        let mut end = expr.len();
 
-        escaped =
-            ch == b'\\' && !in_bracket && !escaped && (flags & GLOB_NOESCAPE != GLOB_NOESCAPE);
-    }
-
-    let component = &expr[..end];
-    // The slashes after it ask for a directory and stand in the results as they are.
-    let slashes = expr[end..].iter().take_while(|&&ch| ch == b'/').count();
-    let mut separator = &expr[end..end + slashes];
-    let rest = &expr[end + slashes..];
-    if cfg!(feature = "break-glob-old-matching") && rest.is_empty() {
-        separator = &expr[expr.len()..];
-    }
-    let last = separator.is_empty();
-
-    let mut fnmatch_flags = 0;
-    if flags & GLOB_NOESCAPE == GLOB_NOESCAPE {
-        fnmatch_flags |= FNM_NOESCAPE;
-    }
-    // A leading period is matched by a wildcard with GLOB_PERIOD alone.
-    if (flags & GLOB_PERIOD == GLOB_PERIOD) == cfg!(feature = "break-glob-old-matching") {
-        fnmatch_flags |= FNM_PERIOD;
-    }
-
-    let name = if cfg!(feature = "break-glob-reads-parents") {
-        None
-    } else {
-        literal_name(component, fnmatch_flags)
-    };
-
-    if let Some(name) = name {
-        // A component with no special character names its file. The directory above it is
-        // looked through and never read, so the right to search it is enough.
-        let path = join(dir, &name);
-        if last {
-            found.extend(look_up(&path, flags, errfunc)?);
-            return Ok(());
-        }
-        // "." and ".." are in every directory: what follows them speaks for itself.
-        let dots = !rest.is_empty() && (name == b"." || name == b"..");
-        if dots || enter(&path, flags, errfunc)? {
-            let path = join(&path, separator);
-            if rest.is_empty() {
-                found.push(c_string(&path));
-            } else {
-                inner_glob(&path, rest, flags, errfunc, found)?;
+        for (at, &ch) in expr.iter().enumerate() {
+            if ch == b'/' && !escaped {
+                end = at;
+                break;
             }
-        }
-    } else {
-        let pattern = c_string(component);
-        for entry in list_dir(dir, flags, errfunc)? {
-            if unsafe { fnmatch(pattern.as_ptr(), entry.name.as_ptr(), fnmatch_flags) } != 0 {
-                continue;
+
+            if ch == b'[' && !escaped {
+                in_bracket = true;
+            } else if ch == b']' {
+                in_bracket = false;
             }
-            let mut path = join(dir, entry.name.as_bytes());
-            let link = matches!(entry.d_type, DT_LNK | DT_UNKNOWN);
+
+            escaped =
+                ch == b'\\' && !in_bracket && !escaped && (flags & GLOB_NOESCAPE != GLOB_NOESCAPE);
+        }
+
+        let component = &expr[..end];
+        // The slashes after it ask for a directory and stand in the results as they are.
+        let slashes = expr[end..].iter().take_while(|&&ch| ch == b'/').count();
+        let mut separator = &expr[end..end + slashes];
+        let rest = &expr[end + slashes..];
+        if cfg!(feature = "break-glob-old-matching") && rest.is_empty() {
+            separator = &expr[expr.len()..];
+        }
+        let last = separator.is_empty();
+
+        let mut fnmatch_flags = 0;
+        if flags & GLOB_NOESCAPE == GLOB_NOESCAPE {
+            fnmatch_flags |= FNM_NOESCAPE;
+        }
+        // A leading period is matched by a wildcard with GLOB_PERIOD alone.
+        if (flags & GLOB_PERIOD == GLOB_PERIOD) == cfg!(feature = "break-glob-old-matching") {
+            fnmatch_flags |= FNM_PERIOD;
+        }
+
+        let name = if cfg!(feature = "break-glob-reads-parents") {
+            None
+        } else {
+            literal_name(component, fnmatch_flags)
+        };
+
+        if let Some(name) = name {
+            // A component with no special character names its file. The directory above it is
+            // looked through and never read, so the right to search it is enough.
+            let path = join(&dir, &name);
             if last {
-                if flags & GLOB_MARK == GLOB_MARK
-                    && (entry.d_type == DT_DIR || link && leads_to_directory(&path))
-                {
-                    path.push(b'/');
+                found.extend(look_up(&path, flags, errfunc)?);
+                return Ok(());
+            }
+            // "." and ".." are in every directory: what follows them speaks for itself.
+            let dots = !rest.is_empty() && (name == b"." || name == b"..");
+            if dots || enter(&path, flags, errfunc)? {
+                let path = join(&path, separator);
+                if rest.is_empty() {
+                    found.push(c_string(&path));
+                } else {
+                    dir = path;
+                    expr = rest;
+                    continue;
                 }
-                found.push(c_string(&path));
-                continue;
             }
-            if !(entry.d_type == DT_DIR || link && enter(&path, flags, errfunc)?) {
-                continue;
-            }
-            path.extend_from_slice(separator);
-            if rest.is_empty() {
-                found.push(c_string(&path));
-            } else {
-                inner_glob(&path, rest, flags, errfunc, found)?;
+        } else {
+            let pattern = c_string(component);
+            for entry in list_dir(&dir, flags, errfunc)? {
+                if unsafe { fnmatch(pattern.as_ptr(), entry.name.as_ptr(), fnmatch_flags) } != 0 {
+                    continue;
+                }
+                let mut path = join(&dir, entry.name.as_bytes());
+                let link = matches!(entry.d_type, DT_LNK | DT_UNKNOWN);
+                if last {
+                    if flags & GLOB_MARK == GLOB_MARK
+                        && (entry.d_type == DT_DIR || link && leads_to_directory(&path))
+                    {
+                        path.push(b'/');
+                    }
+                    found.push(c_string(&path));
+                    continue;
+                }
+                if !(entry.d_type == DT_DIR || link && enter(&path, flags, errfunc)?) {
+                    continue;
+                }
+                path.extend_from_slice(separator);
+                if rest.is_empty() {
+                    found.push(c_string(&path));
+                } else {
+                    inner_glob(&path, rest, flags, errfunc, found)?;
+                }
             }
         }
-    }
 
-    // The errfunc of a directory that cannot be read has had its call: a pattern that finds
-    // nothing is no error.
-    if cfg!(feature = "break-glob-old-matching") && found.is_empty() && !rest.is_empty() {
-        let path = c_string(&join(dir, component));
-        report(&CStr::borrow(&path), ENOENT, flags, errfunc)?;
-    }
+        // The errfunc of a directory that cannot be read has had its call: a pattern that finds
+        // nothing is no error.
+        if cfg!(feature = "break-glob-old-matching") && found.is_empty() && !rest.is_empty() {
+            let path = c_string(&join(&dir, component));
+            report(&CStr::borrow(&path), ENOENT, flags, errfunc)?;
+        }
 
-    Ok(())
+        return Ok(());
+    }
 }
