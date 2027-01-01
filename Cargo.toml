@@ -166,6 +166,7 @@ break-aio-dup-keeps-queue = []
 break-aio-close-handler-locks = []
 break-aio-copy-on-fork = []
 break-aio-close-bare-number = []
+break-aio-closed-kept = []
 
 [profile.dev]
 panic = "abort"

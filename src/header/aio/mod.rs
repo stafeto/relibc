@@ -12,22 +12,38 @@
 //! `close`, `dup2` and `dup3` retire the queue of the number before it changes
 //! hands (`retire`): the requests that have not begun end with ECANCELED, and
 //! the one that runs ends on its own file. For a regular file, a block device,
-//! a directory and a fast socket the call waits for that request, which ends
-//! in bounded time. Any other descriptor (a pipe, a socket, a terminal) may
-//! keep a request for ever, so that request runs on a duplicate of its own.
-//! A file that is waited for has no duplicate: the close of any descriptor of
-//! a file drops the record locks the process holds on it.
+//! a directory and a fast socket the call waits for that request. It waits as
+//! long as the request takes: there is no time limit, also in a signal handler,
+//! and a signal does not end the wait. Any other descriptor (a pipe, a socket,
+//! a terminal) may keep a request for ever, so that request runs on a
+//! duplicate of its own. A file that is waited for has no duplicate: the close
+//! of any descriptor of a file drops the record locks the process holds on it.
+//!
+//! A request submitted while `close` waits gets a queue of its own, which
+//! `close` retires too, in `RETIRE_PASSES` passes at most. Two gaps stay, and
+//! a request submitted in one of them is the program's race with its own
+//! `close`: between the last pass and the change of the number, and while a
+//! first request has not yet made its queue.
 //!
 //! `close` is async-signal-safe. In a signal handler it takes no lock and
-//! makes no memory call: it marks the queue, waits on the word of the running
-//! request, and the thread of the queue cancels the rest when it comes to
-//! them, after the running request has ended.
+//! makes no memory call: it marks the queue and waits on the word of the
+//! running request. The requests behind it are cancelled by the next call that
+//! may take the lock (`settle`): a submission, `aio_cancel`, `aio_error`,
+//! `aio_suspend`, the wait of `lio_listio`, a later `close`, or the thread of
+//! the queue when the running request has ended.
+//!
+//! Limits of this: a loop that closes every number closes the duplicate of a
+//! running request too; a `dup2` or `dup3` that fails after the queue was
+//! retired leaves it cancelled; a handler that already runs at the first
+//! request of the process is not counted; and every queue has a thread, so
+//! about 60 queues at once is what the places for threads allow, beside
+//! AIO_MAX.
 
 use alloc::{boxed::Box, collections::VecDeque, vec::Vec};
 use core::{
     mem::MaybeUninit,
     ptr,
-    sync::atomic::{AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering},
 };
 
 #[cfg(stafeto)]
@@ -37,16 +53,11 @@ use crate::{
     header::{
         bits_sigset_t::sigset_t,
         errno::{EAGAIN, EBADF, ECANCELED, EINPROGRESS, EINTR, EINVAL, EIO, ESPIPE, ETIMEDOUT},
-        fcntl::{
-            F_DUPFD_CLOEXEC, F_DUPFD_CLOFORK, F_GETFL, F_SETFD, FD_CLOEXEC, FD_CLOFORK, O_APPEND,
-            O_DSYNC, O_SYNC, fcntl,
-        },
-        pthread::{
-            PTHREAD_CANCEL_DISABLE, pthread_create, pthread_detach, pthread_setcancelstate,
-        },
+        fcntl::{F_DUPFD_CLOEXEC, F_GETFL, O_APPEND, O_DSYNC, O_SYNC, fcntl},
+        pthread::{pthread_create, pthread_detach},
         signal::{
-            SIG_BLOCK, SIGEV_SIGNAL, SIGEV_THREAD, pthread_sigmask, sigevent, sigfillset, sigqueue,
-            sigval,
+            SIG_BLOCK, SIG_SETMASK, SIGEV_SIGNAL, SIGEV_THREAD, pthread_sigmask, sigevent,
+            sigfillset, sigqueue, sigval,
         },
         sys_stat::{S_IFBLK, S_IFDIR, S_IFMT, S_IFREG, fstat, stat},
         time::{CLOCK_MONOTONIC, timespec},
@@ -216,6 +227,18 @@ static LIVE: AtomicUsize = AtomicUsize::new(0);
 
 static SERIAL: AtomicU32 = AtomicU32::new(0);
 
+/// A `close` in a signal handler marked a queue and left its requests for the
+/// next call that may take the lock.
+static STALE: AtomicBool = AtomicBool::new(false);
+
+/// The passes of `retire` at most, so that a thread that submits without end on
+/// a number being closed does not hold `close` for ever.
+const RETIRE_PASSES: usize = 16;
+
+/// The layer's `fcntl` command: F_DUPFD with close-on-exec and close-on-fork
+/// set in the same step.
+const F_DUPFD_PRIVATE: c_int = 1101;
+
 /// The minimum number of the duplicate of a running request: above the
 /// numbers a program counts on, where the limit of the process allows.
 const COPY_MINIMUM: c_int = 512;
@@ -238,9 +261,10 @@ fn take_slot(fd: c_int) -> Option<usize> {
     let serial = u64::from(SERIAL.fetch_add(1, Ordering::Relaxed) & 0x3fff_ffff);
     SLOTS[at].running.store(IDLE, Ordering::Relaxed);
     LIVE.fetch_add(1, Ordering::SeqCst);
-    SLOTS[at]
-        .word
-        .store(IN_USE | serial << 32 | u64::from(fd as u32), Ordering::SeqCst);
+    SLOTS[at].word.store(
+        IN_USE | serial << 32 | u64::from(fd as u32),
+        Ordering::SeqCst,
+    );
     Some(at)
 }
 
@@ -257,6 +281,7 @@ fn free_all_slots() {
         slot.running.store(IDLE, Ordering::SeqCst);
     }
     LIVE.store(0, Ordering::SeqCst);
+    STALE.store(false, Ordering::SeqCst);
 }
 
 /// Takes the requests that have not begun out of `jobs` and ends them with
@@ -274,23 +299,18 @@ pub(crate) fn in_use() -> bool {
     LIVE.load(Ordering::SeqCst) != 0
 }
 
-/// `close`, `dup2` and `dup3`, before the number `fd` changes hands.
+/// Whether `word` is a lane of the number `fd`.
+fn of_number(word: u64, fd: c_int) -> bool {
+    word & (IN_USE | u64::from(u32::MAX)) == IN_USE | u64::from(fd as u32)
+}
+
+/// Marks every lane of the number that is not marked yet: whether there was one.
 #[cfg(stafeto)]
-pub(crate) fn retire(fd: c_int) {
-    if LIVE.load(Ordering::SeqCst) == 0 {
-        return;
-    }
-    // Deliberate breakage `break-aio-close-keeps-queue`: the queue of the
-    // number stays as it is.
-    if cfg!(feature = "break-aio-close-keeps-queue") {
-        return;
-    }
-    let number = IN_USE | u64::from(fd as u32);
-    let of_number = |word: u64| word & (IN_USE | u64::from(u32::MAX)) == number;
+fn mark(fd: c_int) -> bool {
     let mut marked = false;
     for slot in &SLOTS {
         let mut word = slot.word.load(Ordering::SeqCst);
-        while of_number(word) {
+        while of_number(word, fd) && word & CLOSED == 0 {
             match slot.word.compare_exchange(
                 word,
                 word | CLOSED,
@@ -305,40 +325,21 @@ pub(crate) fn retire(fd: c_int) {
             }
         }
     }
-    if !marked {
-        return;
-    }
-    // A cancellation of the thread acts at the close itself, with the queue
-    // already dealt with.
-    let mut state_before = 0;
-    unsafe { pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &mut state_before) };
-    // Deliberate breakage `break-aio-close-handler-locks`: a handler takes
-    // the lock of the lanes, which the thread under it may hold.
-    let handler = !cfg!(feature = "break-aio-close-handler-locks")
-        && unsafe { stafeto_in_handler() } != 0;
-    if !handler {
-        let mut told = Vec::new();
-        {
-            let mut state = lock();
-            for lane in &mut state.lanes {
-                if lane.fd == fd && closed(lane.slot) {
-                    unsafe { cancel_queued(&mut lane.jobs, &mut told) };
-                }
-            }
-        }
-        for (job, event) in told {
-            unsafe { tell(job, &event) };
-        }
-    }
+    marked
+}
+
+/// Waits until no marked lane of the number has a request on the number. A
+/// signal handler does not wait for the publication of its end, which takes
+/// the lock.
+#[cfg(stafeto)]
+fn wait_for_number(fd: c_int, handler: bool) {
     for slot in &SLOTS {
         loop {
             let word = slot.word.load(Ordering::SeqCst);
-            if !of_number(word) || word & CLOSED == 0 {
+            if !of_number(word, fd) || word & CLOSED == 0 {
                 break;
             }
             let running = slot.running.load(Ordering::SeqCst);
-            // A handler does not wait for the publication, which takes the
-            // lock.
             let wait = match running {
                 STARTING | ON_NUMBER => true,
                 ENDING => !handler,
@@ -357,7 +358,83 @@ pub(crate) fn retire(fd: c_int) {
             };
         }
     }
-    unsafe { pthread_setcancelstate(state_before, ptr::null_mut()) };
+}
+
+/// Ends the requests that have not begun in the marked lanes, and tells of
+/// them. Signals are blocked all along: a handler that left by `siglongjmp`
+/// would keep the lock of the lanes.
+#[cfg(stafeto)]
+fn sweep() {
+    let before = block_signals();
+    let mut told = Vec::new();
+    {
+        let mut state = lock();
+        STALE.store(false, Ordering::SeqCst);
+        for lane in &mut state.lanes {
+            if closed(lane.slot) {
+                unsafe { cancel_queued(&mut lane.jobs, &mut told) };
+            }
+        }
+    }
+    for (job, event) in told {
+        unsafe { tell(job, &event) };
+    }
+    unsafe { pthread_sigmask(SIG_SETMASK, &before, ptr::null_mut()) };
+}
+
+/// The work a `close` in a handler left, done by a call that may take the lock.
+fn settle() {
+    // Deliberate breakage `break-aio-closed-kept`: it is left to the thread of
+    // the queue.
+    #[cfg(stafeto)]
+    if STALE.load(Ordering::SeqCst)
+        && !cfg!(feature = "break-aio-closed-kept")
+        && unsafe { stafeto_in_handler() } == 0
+    {
+        sweep();
+    }
+}
+
+/// `close`, `dup2` and `dup3`, before the number `fd` changes hands.
+#[cfg(stafeto)]
+pub(crate) fn retire(fd: c_int) {
+    if LIVE.load(Ordering::SeqCst) == 0 {
+        return;
+    }
+    // Deliberate breakage `break-aio-close-keeps-queue`: the queue of the
+    // number stays as it is.
+    if cfg!(feature = "break-aio-close-keeps-queue") {
+        return;
+    }
+    let marked = mark(fd);
+    if !marked && !STALE.load(Ordering::SeqCst) {
+        return;
+    }
+    // Deliberate breakage `break-aio-close-handler-locks`: a handler takes
+    // the lock of the lanes, which the thread under it may hold.
+    let handler =
+        !cfg!(feature = "break-aio-close-handler-locks") && unsafe { stafeto_in_handler() } != 0;
+    if handler {
+        if marked {
+            STALE.store(true, Ordering::SeqCst);
+            // A waiter in `aio_suspend` looks again and cancels the rest.
+            EPOCH.fetch_add(1, Ordering::SeqCst);
+            futex_wake(&EPOCH, i32::MAX);
+            wait_for_number(fd, true);
+        }
+        return;
+    }
+    // A request submitted during a wait has a lane of its own: pass again
+    // until a pass finds none.
+    for _ in 0..RETIRE_PASSES {
+        sweep();
+        wait_for_number(fd, false);
+        if !mark(fd) {
+            return;
+        }
+    }
+    sweep();
+    wait_for_number(fd, false);
 }
 
 /// Whether the request has ended (a block that was never used has not).
@@ -472,7 +549,9 @@ pub(crate) unsafe fn notify_event_counted(
             // keys run after, so the next notice may run beside them.
             match flight {
                 Some(notices) => {
-                    let raw = alloc::sync::Arc::into_raw(notices).cast::<c_void>().cast_mut();
+                    let raw = alloc::sync::Arc::into_raw(notices)
+                        .cast::<c_void>()
+                        .cast_mut();
                     with_cleanup(notice_ended, raw, || function(value));
                     notice_ended(raw);
                 }
@@ -549,11 +628,14 @@ unsafe fn group_done(group: *mut Group) {
     }
 }
 
-fn block_signals() {
+/// Blocks every signal: the mask as it was.
+fn block_signals() -> sigset_t {
     let mut set = MaybeUninit::<sigset_t>::uninit();
+    let mut before = MaybeUninit::<sigset_t>::zeroed();
     unsafe {
         sigfillset(set.as_mut_ptr());
-        pthread_sigmask(SIG_BLOCK, set.as_ptr(), ptr::null_mut());
+        pthread_sigmask(SIG_BLOCK, set.as_ptr(), before.as_mut_ptr());
+        before.assume_init()
     }
 }
 
@@ -612,7 +694,7 @@ fn copy_of(fd: c_int) -> Result<c_int, c_int> {
     let command = if cfg!(feature = "break-aio-copy-on-fork") {
         F_DUPFD_CLOEXEC
     } else {
-        F_DUPFD_CLOFORK
+        F_DUPFD_PRIVATE
     };
     let mut copy = unsafe { fcntl(fd, command, COPY_MINIMUM as c_ulonglong) };
     if copy < 0 {
@@ -621,12 +703,6 @@ fn copy_of(fd: c_int) -> Result<c_int, c_int> {
     if copy < 0 {
         return Err(platform::ERRNO.get());
     }
-    let flags = if cfg!(feature = "break-aio-copy-on-fork") {
-        FD_CLOEXEC
-    } else {
-        FD_CLOEXEC | FD_CLOFORK
-    };
-    unsafe { fcntl(copy, F_SETFD, flags as c_ulonglong) };
     Ok(copy)
 }
 
@@ -669,9 +745,7 @@ unsafe fn carry_out(slot: usize, fd: c_int, job: Job) {
             }
             // Never on the bare number. Deliberate breakage
             // `break-aio-close-bare-number`.
-            Err(_) if cfg!(feature = "break-aio-close-bare-number") => unsafe {
-                operate(job, fd)
-            },
+            Err(_) if cfg!(feature = "break-aio-close-bare-number") => unsafe { operate(job, fd) },
             Err(errno) => {
                 set_running(slot, ENDING);
                 (errno, -1)
@@ -740,6 +814,7 @@ unsafe fn submit(cb: *mut aiocb, kind: Kind, group: *mut Group) -> Result<(), c_
             return Err(EINVAL);
         }
     }
+    settle();
     request.__return = -1;
     state_of(cb).store(RUNNING, Ordering::Release);
     let fd = request.aio_fildes;
@@ -930,6 +1005,7 @@ pub unsafe extern "C" fn lio_listio(
         for request in &queued {
             loop {
                 let seen = EPOCH.load(Ordering::SeqCst);
+                settle();
                 let state = state_of(*request).load(Ordering::Acquire);
                 if state != RUNNING {
                     if state > ENDED {
@@ -962,6 +1038,7 @@ pub unsafe extern "C" fn lio_listio(
 /// `aiocbp` points to a control block.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn aio_error(aiocbp: *const aiocb) -> c_int {
+    settle();
     match state_of(aiocbp).load(Ordering::Acquire) {
         NEW | TAKEN => EINVAL,
         RUNNING => EINPROGRESS,
@@ -1007,6 +1084,7 @@ pub unsafe extern "C" fn aio_cancel(fildes: c_int, aiocbp: *mut aiocb) -> c_int 
             return AIO_ALLDONE;
         }
     }
+    settle();
     let mut told: Vec<(Job, sigevent)> = Vec::new();
     let mut not_cancelled = false;
     {
@@ -1085,6 +1163,7 @@ pub unsafe extern "C" fn aio_suspend(
     };
     loop {
         let seen = EPOCH.load(Ordering::SeqCst);
+        settle();
         for i in 0..nent as usize {
             let request = unsafe { *list.add(i) };
             if !request.is_null() && ended(request) {
