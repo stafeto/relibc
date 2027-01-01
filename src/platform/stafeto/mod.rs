@@ -609,6 +609,9 @@ unsafe extern "C" {
     pub(crate) fn stafeto_in_handler() -> c_int;
     /// The layer counts the handlers it calls from now on.
     pub(crate) fn stafeto_track_handlers();
+    /// Whether `fd` names a file or a directory of `/data`, from the layer's
+    /// table: no service is asked.
+    pub(crate) fn stafeto_fd_data(fd: c_int) -> c_int;
     /// `sigqueue` to the caller's own process with the code SI_ASYNCIO.
     pub(crate) fn stafeto_sigqueue_asyncio(signal: c_int, value: u64) -> c_int;
 }

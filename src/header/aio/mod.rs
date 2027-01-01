@@ -6,10 +6,18 @@
 //! carries the queue's requests out in order, one at a time; the thread ends
 //! with the queue. A read of a descriptor that may keep it for ever (a pipe, a
 //! socket, a terminal) has a queue of its own, so it holds back no write, also
-//! when the peer waits for that write. A request that has not begun can be cancelled. The end of
+//! when the peer waits for that write: such a descriptor may have two queues.
+//! A request that has not begun can be cancelled. The end of
 //! a request is published in the control block (`aio_error`, `aio_return`),
 //! wakes `aio_suspend` and `lio_listio` and then notifies as the request's
 //! `sigevent` asks. The queues are not inherited by a child of `fork`.
+//!
+//! A notice the system refuses for the moment stays with the thread of its
+//! queue, which tries it again between the requests, oldest first, for a
+//! second. A thread the function of SIGEV_THREAD needs is asked for again only
+//! on EAGAIN. A notice not yet accepted is lost at `exec` and `exit`, and the
+//! stack a program gives in the attributes stays the program's until the
+//! notice has ended.
 //!
 //! `close`, `dup2` and `dup3` retire the queue of the number before it changes
 //! hands (`retire`): the requests that have not begun end with ECANCELED, and
@@ -38,8 +46,8 @@
 //! running request too; a `dup2` or `dup3` that fails after the queue was
 //! retired leaves it cancelled; a handler that already runs at the first
 //! request of the process is not counted; and every queue has a thread, so
-//! about 60 queues at once is what the places for threads allow, beside
-//! AIO_MAX.
+//! about 60 queues at once is what the places for threads allow (about 30
+//! sockets that are read and written), beside AIO_MAX.
 
 use alloc::{boxed::Box, collections::VecDeque, vec::Vec};
 use core::{
@@ -52,7 +60,9 @@ use core::{
 use crate::header::pthread::with_cleanup;
 // Declared there: a declaration here would go into `aio.h`.
 #[cfg(stafeto)]
-use crate::platform::sys::{stafeto_in_handler, stafeto_sigqueue_asyncio, stafeto_track_handlers};
+use crate::platform::sys::{
+    stafeto_fd_data, stafeto_in_handler, stafeto_sigqueue_asyncio, stafeto_track_handlers,
+};
 use crate::{
     error::Errno,
     header::{
@@ -65,7 +75,7 @@ use crate::{
             sigfillset, sigqueue, sigval,
         },
         sys_stat::{S_IFBLK, S_IFDIR, S_IFMT, S_IFREG, fstat, stat},
-        time::{CLOCK_MONOTONIC, nanosleep, timespec},
+        time::{CLOCK_MONOTONIC, clock_gettime, nanosleep, timespec},
         unistd::{fdatasync, fsync, getpid, pread, pwrite, read, write},
     },
     out::Out,
@@ -408,7 +418,7 @@ fn sweep() {
         }
     }
     for job in told {
-        unsafe { tell(job, false) };
+        unsafe { tell(job) };
     }
     unsafe { pthread_sigmask(SIG_SETMASK, &before, ptr::null_mut()) };
 }
@@ -563,6 +573,12 @@ pub(crate) unsafe fn notify_event_counted(
     event: &sigevent,
     flight: Option<alloc::sync::Arc<Notices>>,
 ) -> bool {
+    unsafe { notify(event, flight) }.is_ok()
+}
+
+/// The notice of `event`: the error of `pthread_create` when the thread of the
+/// function was refused.
+unsafe fn notify(event: &sigevent, flight: Option<alloc::sync::Arc<Notices>>) -> Result<(), c_int> {
     if event.sigev_notify == SIGEV_SIGNAL && event.sigev_signo != 0 {
         sigqueue(getpid(), event.sigev_signo, event.sigev_value);
     }
@@ -611,10 +627,10 @@ pub(crate) unsafe fn notify_event_counted(
             if let Some(flight) = &call.2 {
                 flight.ended();
             }
-            return false;
+            return Err(made);
         }
     }
-    true
+    Ok(())
 }
 
 /// Publishes the end of a request: the value, then the error, which tells a
@@ -645,7 +661,7 @@ unsafe fn refused(cb: *mut aiocb, error: c_int) {
 /// same step that publishes the end, so `aio_cancel` counts a request as
 /// running exactly as long as `aio_error` does, and never while its notice is
 /// on the way.
-unsafe fn finish_running(slot: usize, job: Job, error: c_int, value: ssize_t) {
+unsafe fn finish_running(slot: usize, job: Job, error: c_int, value: ssize_t, held: &mut Held) {
     {
         let mut state = lock();
         if let Some(lane) = state.lanes.iter_mut().find(|l| l.slot == slot) {
@@ -654,28 +670,30 @@ unsafe fn finish_running(slot: usize, job: Job, error: c_int, value: ssize_t) {
         unsafe { publish(job.cb, error, value) };
         set_running(slot, IDLE);
     }
-    unsafe { tell(job, true) };
+    unsafe { held.add(job) };
 }
 
-/// The notices of a request whose end is published. The lock of the lanes is
-/// free: a notice makes a thread or sends a signal.
-unsafe fn tell(job: Job, patient: bool) {
-    unsafe { deliver(&job.notice, patient) };
-    unsafe { group_done(job.group, patient) };
+/// The notices of a request whose end is published, tried once: for a
+/// program's own thread, in `aio_cancel`, `close` or `lio_listio`. The lock of
+/// the lanes is free: a notice makes a thread or sends a signal. A refused
+/// notice is lost, and `aio_error` still tells the end.
+unsafe fn tell(job: Job) {
+    let _ = unsafe { deliver(&job.notice) };
+    if let Some(notice) = unsafe { group_done(job.group) } {
+        let _ = unsafe { deliver(&notice) };
+    }
 }
 
-/// How many times the thread of a queue asks for a notice the system refuses
-/// for the moment, `NOTICE_NAP_NS` apart: a second in all.
-const NOTICE_TRIES: u32 = 100;
+/// How long the thread of a queue sleeps between two tries of a refused notice
+/// when it has no request.
 const NOTICE_NAP_NS: c_long = 10_000_000;
 
-/// One try of a notice: false when the system refused it and may take it later
-/// (no room in the queue of signals, no memory for the thread).
-unsafe fn send(event: &sigevent) -> bool {
+/// The notice of `event`: the error of the refusal.
+unsafe fn send(event: &sigevent) -> Result<(), c_int> {
     if event.sigev_notify == SIGEV_SIGNAL && event.sigev_signo != 0 {
-        return queue_signal(event) != Err(EAGAIN);
+        return queue_signal(event);
     }
-    unsafe { notify_event_counted(event, None) }
+    unsafe { notify(event, None) }
 }
 
 /// The signal of a notice, with SI_ASYNCIO for its code.
@@ -696,11 +714,8 @@ fn queue_signal(event: &sigevent) -> Result<(), c_int> {
     }
 }
 
-/// The notice of `event`. A refused one is tried again for a second when the
-/// caller is the thread of a queue (`patient`); a program's own thread, in
-/// `aio_cancel`, `close` or `lio_listio`, tries once. After that the notice is
-/// lost, and `aio_error` still tells the end.
-unsafe fn deliver(notice: &Notice, patient: bool) {
+/// One try of the notice, with the attributes the request kept.
+unsafe fn deliver(notice: &Notice) -> Result<(), c_int> {
     let mut event = notice.event.clone();
     // A copy of the request's copy: `pthread_attr_t` is plain data.
     let mut attributes = notice
@@ -710,31 +725,90 @@ unsafe fn deliver(notice: &Notice, patient: bool) {
     if let Some(attributes) = &mut attributes {
         event.sigev_notify_attributes = attributes;
     }
-    // Deliberate breakage `break-aio-notice-once`.
-    let tries = if patient && !cfg!(feature = "break-aio-notice-once") {
-        NOTICE_TRIES
+    unsafe { send(&event) }
+}
+
+/// The notice of the list `group` belongs to, when this request ends the list.
+unsafe fn group_done(group: *mut Group) -> Option<Notice> {
+    if group.is_null() {
+        return None;
+    }
+    if unsafe { (*group).left.fetch_sub(1, Ordering::AcqRel) } == 1 {
+        Some(unsafe { Box::from_raw(group) }.notice)
     } else {
-        1
-    };
-    for tried in 1..=tries {
-        if unsafe { send(&event) } || tried == tries {
-            return;
-        }
-        let nap = timespec {
-            tv_sec: 0,
-            tv_nsec: NOTICE_NAP_NS,
-        };
-        unsafe { nanosleep(&nap, ptr::null_mut()) };
+        None
     }
 }
 
-unsafe fn group_done(group: *mut Group, patient: bool) {
-    if group.is_null() {
-        return;
+fn now() -> timespec {
+    let mut now = timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    unsafe { clock_gettime(CLOCK_MONOTONIC, &mut now) };
+    now
+}
+
+fn nap() {
+    let nap = timespec {
+        tv_sec: 0,
+        tv_nsec: NOTICE_NAP_NS,
+    };
+    unsafe { nanosleep(&nap, ptr::null_mut()) };
+}
+
+/// The notices a queue's thread has not got rid of, oldest first, each with the
+/// end of its patience, a second after it was put here.
+#[derive(Default)]
+struct Held(VecDeque<(Notice, timespec)>);
+
+impl Held {
+    /// The notices of a request whose end is published.
+    unsafe fn add(&mut self, job: Job) {
+        self.push(job.notice);
+        if let Some(notice) = unsafe { group_done(job.group) } {
+            self.push(notice);
+        }
+        unsafe { self.give() };
     }
-    if unsafe { (*group).left.fetch_sub(1, Ordering::AcqRel) } == 1 {
-        let group = unsafe { Box::from_raw(group) };
-        unsafe { deliver(&group.notice, patient) };
+
+    fn push(&mut self, notice: Notice) {
+        let mut until = now();
+        until.tv_sec += 1;
+        self.0.push_back((notice, until));
+    }
+
+    /// Gives what the system takes, in order: the first refusal for the moment
+    /// ends the pass, unless the patience with that notice is over. It does
+    /// not sleep. Deliberate breakage `break-aio-notice-once`: one try each.
+    unsafe fn give(&mut self) {
+        while let Some((notice, until)) = self.0.front() {
+            let refused = unsafe { deliver(notice) } == Err(EAGAIN);
+            let late = {
+                let at = now();
+                (at.tv_sec, at.tv_nsec) >= (until.tv_sec, until.tv_nsec)
+            };
+            if refused && !late && !cfg!(feature = "break-aio-notice-once") {
+                // Deliberate breakage `break-aio-notice-naps`: the requests
+                // wait with the notice.
+                if cfg!(feature = "break-aio-notice-naps") {
+                    nap();
+                    continue;
+                }
+                return;
+            }
+            self.0.pop_front();
+        }
+    }
+
+    /// Gives the rest before the thread ends.
+    unsafe fn finish(&mut self) {
+        while !self.0.is_empty() {
+            unsafe { self.give() };
+            if !self.0.is_empty() {
+                nap();
+            }
+        }
     }
 }
 
@@ -789,6 +863,12 @@ fn bounded(fd: c_int) -> bool {
     if fd >= FAST_BASE {
         return true;
     }
+    // A file of `/data` is known from the layer's table: `fstat` would wait
+    // behind a lease on the file, and `aio_read` with it.
+    #[cfg(stafeto)]
+    if unsafe { stafeto_fd_data(fd) } != 0 {
+        return true;
+    }
     let mut status = MaybeUninit::<stat>::uninit();
     if unsafe { fstat(fd, status.as_mut_ptr()) } != 0 {
         return true;
@@ -840,7 +920,7 @@ unsafe fn operate(job: &Job, fd: c_int) -> (c_int, ssize_t) {
 
 /// Carries out the request that runs in the lane of `slot`, whose number is
 /// `fd` and held by the state `STARTING`.
-unsafe fn carry_out(slot: usize, fd: c_int, job: Job) {
+unsafe fn carry_out(slot: usize, fd: c_int, job: Job, held: &mut Held) {
     // The kind is asked once, here, and decides what `close` does.
     let (error, value) = if bounded(fd) {
         set_running(slot, ON_NUMBER);
@@ -865,52 +945,61 @@ unsafe fn carry_out(slot: usize, fd: c_int, job: Job) {
             }
         }
     };
-    unsafe { finish_running(slot, job, error, value) };
+    unsafe { finish_running(slot, job, error, value, held) };
 }
 
 /// The thread of a lane: its requests in order, and the end of the lane
-/// when none is left or the number was retired.
+/// when none is left or the number was retired. Notices the system refused are
+/// tried between the requests; a lane with notices left stays while it is
+/// open, so a new request waits one nap at most.
 extern "C" fn worker(arg: *mut c_void) -> *mut c_void {
     block_signals();
     let slot = arg as usize;
+    let mut held = Held::default();
     loop {
         let mut told = Vec::new();
+        unsafe { held.give() };
         let job = {
             let mut state = lock();
             let Some(at) = state.lanes.iter().position(|l| l.slot == slot) else {
-                return ptr::null_mut();
+                break;
             };
             let fd = state.lanes[at].fd;
             let next = !state.lanes[at].jobs.is_empty();
-            let begins = next && {
-                // Held before the look at the mark: `retire` marks and then
-                // looks at this word.
-                set_running(slot, STARTING);
-                !closed(slot)
-            };
-            match begins.then(|| state.lanes[at].jobs.pop_front()).flatten() {
-                Some(job) => {
-                    state.lanes[at].running = true;
-                    Some((fd, job))
-                }
-                None => {
-                    unsafe { cancel_queued(&mut state.lanes[at].jobs, &mut told) };
-                    state.lanes.swap_remove(at);
-                    free_slot(slot);
-                    None
+            if !next && !held.0.is_empty() && !closed(slot) {
+                None
+            } else {
+                let begins = next && {
+                    // Held before the look at the mark: `retire` marks and then
+                    // looks at this word.
+                    set_running(slot, STARTING);
+                    !closed(slot)
+                };
+                match begins.then(|| state.lanes[at].jobs.pop_front()).flatten() {
+                    Some(job) => {
+                        state.lanes[at].running = true;
+                        Some((fd, job))
+                    }
+                    None => {
+                        unsafe { cancel_queued(&mut state.lanes[at].jobs, &mut told) };
+                        state.lanes.swap_remove(at);
+                        free_slot(slot);
+                        drop(state);
+                        for job in told {
+                            unsafe { held.add(job) };
+                        }
+                        break;
+                    }
                 }
             }
         };
         match job {
-            Some((fd, job)) => unsafe { carry_out(slot, fd, job) },
-            None => {
-                for job in told {
-                    unsafe { tell(job, true) };
-                }
-                return ptr::null_mut();
-            }
+            Some((fd, job)) => unsafe { carry_out(slot, fd, job, &mut held) },
+            None => nap(),
         }
     }
+    unsafe { held.finish() };
+    ptr::null_mut()
 }
 
 /// Queues a request whose descriptor is checked; the error number if not.
@@ -1114,7 +1203,9 @@ pub unsafe extern "C" fn lio_listio(
             }
         }
     }
-    unsafe { group_done(group, false) };
+    if let Some(notice) = unsafe { group_done(group) } {
+        let _ = unsafe { deliver(&notice) };
+    }
     if mode == LIO_WAIT {
         for request in &queued {
             loop {
@@ -1229,7 +1320,7 @@ pub unsafe extern "C" fn aio_cancel(fildes: c_int, aiocbp: *mut aiocb) -> c_int 
     }
     let any = !told.is_empty();
     for job in told {
-        unsafe { tell(job, false) };
+        unsafe { tell(job) };
     }
     if not_cancelled {
         AIO_NOTCANCELED
