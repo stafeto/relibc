@@ -76,6 +76,10 @@ pub unsafe extern "C" fn glob(
             (*pglob).gl_pathc = 0;
             (*pglob).gl_pathv = ptr::null_mut();
             (*pglob).__opaque = ptr::null_mut();
+            // globfree leaves the first gl_offs places alone.
+            if flags & GLOB_DOOFFS != GLOB_DOOFFS {
+                (*pglob).gl_offs = 0;
+            }
         }
     }
 
@@ -172,6 +176,8 @@ pub unsafe extern "C" fn globfree(pglob: *mut glob_t) {
         }
         unsafe {
             (*pglob).gl_pathv = ptr::null_mut();
+            // A second globfree has nothing to free.
+            (*pglob).__opaque = ptr::null_mut();
         }
     }
 }
@@ -215,9 +221,10 @@ fn list_dir(
         return Ok(results);
     }
 
-    platform::ERRNO.set(0);
-
     loop {
+        // NULL with errno set is an error of readdir; what the entries before left in errno
+        // is not.
+        platform::ERRNO.set(0);
         let entry = unsafe { readdir(&mut *dir) };
         if entry.is_null() {
             break;
@@ -246,6 +253,7 @@ fn list_dir(
                     let errno = platform::ERRNO.get();
                     platform::ERRNO.set(old_errno);
                     if errfunc(full_path.as_ptr(), errno) != 0 || abort_on_error {
+                        closedir(Box::from_raw(dir));
                         return Err(GLOB_ABORTED);
                     }
                 }
