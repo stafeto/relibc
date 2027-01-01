@@ -10,8 +10,9 @@ use crate::{
     c_str::{CStr, CString},
     header::{
         dirent::{closedir, opendir, readdir},
-        errno::{ENOENT, ENOTDIR},
+        errno::{ENAMETOOLONG, ENOENT, ENOTDIR},
         fnmatch::{FNM_NOESCAPE, FNM_PERIOD, fnmatch, literal_name},
+        limits::PATH_MAX,
         sys_stat::{S_IFDIR, S_IFLNK, S_IFMT, lstat, stat},
     },
     platform::{
@@ -206,13 +207,12 @@ fn list_dir(path: &[u8], flags: c_int, errfunc: GlobErrorFunc) -> Result<Vec<Dir
     while length > 1 && path[length - 1] == b'/' {
         length -= 1;
     }
-    let path = c_string(&path[..length]);
-    let open_path = if path.as_bytes().is_empty() {
+    let path = if length == 0 {
         c_string(b".")
     } else {
-        path.clone()
+        c_string(&path[..length])
     };
-    let dir = unsafe { opendir(open_path.as_ptr()) };
+    let dir = unsafe { opendir(path.as_ptr()) };
 
     if dir.is_null() {
         let new_errno = platform::ERRNO.get();
@@ -344,6 +344,12 @@ fn inner_glob(
     errfunc: GlobErrorFunc,
     found: &mut Vec<CString>,
 ) -> Result<(), c_int> {
+    // A pattern of "." components goes one call deeper for each, with no lookup between.
+    if dir.len() >= PATH_MAX {
+        let path = c_string(dir);
+        return report(&CStr::borrow(&path), ENAMETOOLONG, flags, errfunc);
+    }
+
     // The first component ends at the first '/' that no backslash escapes. A backslash is an
     // ordinary character in brackets.
     let mut in_bracket = false;

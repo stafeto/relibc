@@ -285,7 +285,9 @@ fn fnmatch_internal(
     flags: c_int,
 ) -> c_int {
     let fold = flags & FNM_CASEFOLD != 0;
-    if flags & FNM_PERIOD != 0 && s.at(si) == b'.' && pat.at(pi) != b'.' {
+    // A period may stand escaped in the pattern.
+    let escape = flags & FNM_NOESCAPE == 0 && pat.at(pi) == b'\\';
+    if flags & FNM_PERIOD != 0 && s.at(si) == b'.' && pat.at(pi + usize::from(escape)) != b'.' {
         return FNM_NOMATCH;
     }
     loop {
