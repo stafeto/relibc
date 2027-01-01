@@ -159,6 +159,9 @@ break-timer-firing = []
 # Deliberate break of stafeto's tests: glob reads the directory above every component of a
 # pattern, those with no special character included.
 break-glob-reads-parents = []
+# Deliberate break of stafeto's tests: crypt takes the hash of a stored $7$ or
+# $8$ string as part of the salt.
+break-crypt-stored-hash = []
 
 [profile.dev]
 panic = "abort"

@@ -9,6 +9,12 @@ int main()
     char *result = crypt("pleaseletmein", "$8$3e8$salt");
     assert(strcmp(result, expected_output) == 0);
 
+    // A stored hash gives itself again
+    result = crypt("pleaseletmein", expected_output);
+    assert(strcmp(result, expected_output) == 0);
+    result = crypt("another password", expected_output);
+    assert(strcmp(result, expected_output) != 0);
+
     // No salt
     result = crypt("pleaseletmein", "$8$3e8$");
     assert(result != NULL);
