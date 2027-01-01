@@ -2,6 +2,8 @@
 //!
 //! See <https://pubs.opengroup.org/onlinepubs/9799919799/basedefs/fnmatch.h.html>.
 
+use alloc::vec::Vec;
+
 use crate::platform::types::{c_char, c_int};
 
 /// The input string does not match the specified pattern.
@@ -133,6 +135,27 @@ fn pat_next(pat: Text, i: usize, m: usize, flags: c_int) -> (i32, usize) {
         };
     }
     (i32::from(at(start)), 1 + esc)
+}
+
+/// The one name that a pattern with no special character stands for, its escapes taken off;
+/// `None` for a pattern with a `*`, a `?` or a bracket expression.
+pub(crate) fn literal_name(pattern: &[u8], flags: c_int) -> Option<Vec<u8>> {
+    let mut name = Vec::new();
+    let mut i = 0;
+    while let Some(&byte) = pattern.get(i) {
+        match byte {
+            b'*' | b'?' => return None,
+            // A `[` that no `]` closes is an ordinary character.
+            b'[' if pat_next(Text(pattern), i, usize::MAX, flags).0 == BRACKET => return None,
+            b'\\' if flags & FNM_NOESCAPE == 0 && i + 1 < pattern.len() => {
+                i += 1;
+                name.push(pattern[i]);
+            }
+            _ => name.push(byte),
+        }
+        i += 1;
+    }
+    Some(name)
 }
 
 fn casefold(k: i32) -> i32 {
