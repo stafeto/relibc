@@ -495,7 +495,8 @@ fn walk<'a>(
         }
 
         // The errfunc of a directory that cannot be read has had its call: a pattern that finds
-        // nothing is no error.
+        // nothing is no error. The break below shows with break-glob-reads-parents alone: by
+        // itself a component with no special character goes on in the loop, past this line.
         if cfg!(feature = "break-glob-old-matching") && found.is_empty() && !rest.is_empty() {
             let path = c_string(&join(&dir, component));
             report(&CStr::borrow(&path), ENOENT, flags, errfunc)?;
