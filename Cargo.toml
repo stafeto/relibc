@@ -172,6 +172,7 @@ break-aio-copy-low = []
 break-aio-one-queue = []
 break-aio-notice-once = []
 break-aio-notice-code = []
+break-aio-attr-by-pointer = []
 
 [profile.dev]
 panic = "abort"

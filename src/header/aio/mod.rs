@@ -72,7 +72,8 @@ use crate::{
     platform::{
         self, Pal, Sys,
         types::{
-            c_char, c_int, c_long, c_ulonglong, c_void, off_t, pid_t, pthread_t, size_t, ssize_t,
+            c_char, c_int, c_long, c_ulonglong, c_void, off_t, pid_t, pthread_attr_t, pthread_t,
+            size_t, ssize_t,
         },
     },
     sync::{Mutex, futex_wake},
@@ -149,14 +150,43 @@ enum Kind {
 /// that have not ended, and one for the call itself while it is queueing.
 struct Group {
     left: AtomicUsize,
-    event: sigevent,
+    notice: Notice,
 }
 
-#[derive(Clone, Copy)]
+/// A notice to give later: the `sigevent` and the thread attributes it points
+/// to, as they were when the request was made. The program may change or
+/// destroy them once it sees the end.
+struct Notice {
+    event: sigevent,
+    attributes: Option<pthread_attr_t>,
+}
+
+impl Notice {
+    /// # Safety
+    /// The attributes of a SIGEV_THREAD `event` are null or initialized.
+    unsafe fn of(event: &sigevent) -> Notice {
+        // Deliberate breakage `break-aio-attr-by-pointer`: the pointer is read
+        // when the notice is given.
+        let attributes = if event.sigev_notify == SIGEV_THREAD
+            && !event.sigev_notify_attributes.is_null()
+            && !cfg!(feature = "break-aio-attr-by-pointer")
+        {
+            Some(unsafe { ptr::read(event.sigev_notify_attributes) })
+        } else {
+            None
+        };
+        Notice {
+            event: event.clone(),
+            attributes,
+        }
+    }
+}
+
 struct Job {
     cb: *mut aiocb,
     kind: Kind,
     group: *mut Group,
+    notice: Notice,
 }
 
 /// The requests of one descriptor, in order, and the thread that carries
@@ -287,10 +317,10 @@ fn free_all_slots() {
 
 /// Takes the requests that have not begun out of `jobs` and ends them with
 /// ECANCELED. The notices go to `told`, for after the lock.
-unsafe fn cancel_queued(jobs: &mut VecDeque<Job>, told: &mut Vec<(Job, sigevent)>) {
+unsafe fn cancel_queued(jobs: &mut VecDeque<Job>, told: &mut Vec<Job>) {
     while let Some(job) = jobs.pop_front() {
-        told.push((job, unsafe { (*job.cb).aio_sigevent.clone() }));
         unsafe { publish(job.cb, ECANCELED, -1) };
+        told.push(job);
     }
 }
 
@@ -377,8 +407,8 @@ fn sweep() {
             }
         }
     }
-    for (job, event) in told {
-        unsafe { tell(job, &event, false) };
+    for job in told {
+        unsafe { tell(job, false) };
     }
     unsafe { pthread_sigmask(SIG_SETMASK, &before, ptr::null_mut()) };
 }
@@ -604,7 +634,6 @@ unsafe fn publish(cb: *mut aiocb, error: c_int, value: ssize_t) {
 /// running exactly as long as `aio_error` does, and never while its notice is
 /// on the way.
 unsafe fn finish_running(slot: usize, job: Job, error: c_int, value: ssize_t) {
-    let event = unsafe { (*job.cb).aio_sigevent.clone() };
     {
         let mut state = lock();
         if let Some(lane) = state.lanes.iter_mut().find(|l| l.slot == slot) {
@@ -613,13 +642,13 @@ unsafe fn finish_running(slot: usize, job: Job, error: c_int, value: ssize_t) {
         unsafe { publish(job.cb, error, value) };
         set_running(slot, IDLE);
     }
-    unsafe { tell(job, &event, true) };
+    unsafe { tell(job, true) };
 }
 
 /// The notices of a request whose end is published. The lock of the lanes is
 /// free: a notice makes a thread or sends a signal.
-unsafe fn tell(job: Job, event: &sigevent, patient: bool) {
-    unsafe { deliver(event, patient) };
+unsafe fn tell(job: Job, patient: bool) {
+    unsafe { deliver(&job.notice, patient) };
     unsafe { group_done(job.group, patient) };
 }
 
@@ -659,7 +688,16 @@ fn queue_signal(event: &sigevent) -> Result<(), c_int> {
 /// caller is the thread of a queue (`patient`); a program's own thread, in
 /// `aio_cancel`, `close` or `lio_listio`, tries once. After that the notice is
 /// lost, and `aio_error` still tells the end.
-unsafe fn deliver(event: &sigevent, patient: bool) {
+unsafe fn deliver(notice: &Notice, patient: bool) {
+    let mut event = notice.event.clone();
+    // A copy of the request's copy: `pthread_attr_t` is plain data.
+    let mut attributes = notice
+        .attributes
+        .as_ref()
+        .map(|kept| unsafe { ptr::read(kept) });
+    if let Some(attributes) = &mut attributes {
+        event.sigev_notify_attributes = attributes;
+    }
     // Deliberate breakage `break-aio-notice-once`.
     let tries = if patient && !cfg!(feature = "break-aio-notice-once") {
         NOTICE_TRIES
@@ -667,7 +705,7 @@ unsafe fn deliver(event: &sigevent, patient: bool) {
         1
     };
     for tried in 1..=tries {
-        if unsafe { send(event) } || tried == tries {
+        if unsafe { send(&event) } || tried == tries {
             return;
         }
         let nap = timespec {
@@ -684,7 +722,7 @@ unsafe fn group_done(group: *mut Group, patient: bool) {
     }
     if unsafe { (*group).left.fetch_sub(1, Ordering::AcqRel) } == 1 {
         let group = unsafe { Box::from_raw(group) };
-        unsafe { deliver(&group.event, patient) };
+        unsafe { deliver(&group.notice, patient) };
     }
 }
 
@@ -770,7 +808,7 @@ fn copy_of(fd: c_int) -> Result<c_int, c_int> {
 }
 
 /// Carries a request out on `fd`.
-unsafe fn operate(job: Job, fd: c_int) -> (c_int, ssize_t) {
+unsafe fn operate(job: &Job, fd: c_int) -> (c_int, ssize_t) {
     match job.kind {
         Kind::Read | Kind::Write => unsafe { transfer(job.cb, job.kind, fd) },
         Kind::Sync | Kind::DataSync => {
@@ -794,21 +832,21 @@ unsafe fn carry_out(slot: usize, fd: c_int, job: Job) {
     // The kind is asked once, here, and decides what `close` does.
     let (error, value) = if bounded(fd) {
         set_running(slot, ON_NUMBER);
-        let end = unsafe { operate(job, fd) };
+        let end = unsafe { operate(&job, fd) };
         set_running(slot, ENDING);
         end
     } else {
         match copy_of(fd) {
             Ok(copy) => {
                 set_running(slot, IDLE);
-                let end = unsafe { operate(job, copy) };
+                let end = unsafe { operate(&job, copy) };
                 // The layer's close: the duplicate has no queue.
                 let _ = Sys::close(copy);
                 end
             }
             // Never on the bare number. Deliberate breakage
             // `break-aio-close-bare-number`.
-            Err(_) if cfg!(feature = "break-aio-close-bare-number") => unsafe { operate(job, fd) },
+            Err(_) if cfg!(feature = "break-aio-close-bare-number") => unsafe { operate(&job, fd) },
             Err(errno) => {
                 set_running(slot, ENDING);
                 (errno, -1)
@@ -831,16 +869,15 @@ extern "C" fn worker(arg: *mut c_void) -> *mut c_void {
                 return ptr::null_mut();
             };
             let fd = state.lanes[at].fd;
-            let next = state.lanes[at].jobs.front().copied();
-            let job = next.filter(|_| {
+            let next = !state.lanes[at].jobs.is_empty();
+            let begins = next && {
                 // Held before the look at the mark: `retire` marks and then
                 // looks at this word.
                 set_running(slot, STARTING);
                 !closed(slot)
-            });
-            match job {
+            };
+            match begins.then(|| state.lanes[at].jobs.pop_front()).flatten() {
                 Some(job) => {
-                    state.lanes[at].jobs.pop_front();
                     state.lanes[at].running = true;
                     Some((fd, job))
                 }
@@ -855,8 +892,8 @@ extern "C" fn worker(arg: *mut c_void) -> *mut c_void {
         match job {
             Some((fd, job)) => unsafe { carry_out(slot, fd, job) },
             None => {
-                for (job, event) in told {
-                    unsafe { tell(job, &event, true) };
+                for job in told {
+                    unsafe { tell(job, true) };
                 }
                 return ptr::null_mut();
             }
@@ -893,7 +930,12 @@ unsafe fn submit(cb: *mut aiocb, kind: Kind, group: *mut Group) -> Result<(), c_
         state_of(cb).store(NEW, Ordering::Release);
         return Err(EAGAIN);
     }
-    let job = Job { cb, kind, group };
+    let job = Job {
+        cb,
+        kind,
+        group,
+        notice: unsafe { Notice::of(&request.aio_sigevent) },
+    };
     if let Some(lane) = state
         .lanes
         .iter_mut()
@@ -1018,7 +1060,7 @@ pub unsafe extern "C" fn lio_listio(
     let group = if mode == LIO_NOWAIT && !sig.is_null() {
         Box::into_raw(Box::new(Group {
             left: AtomicUsize::new(1),
-            event: unsafe { (*sig).clone() },
+            notice: unsafe { Notice::of(&*sig) },
         }))
     } else {
         ptr::null_mut()
@@ -1151,7 +1193,7 @@ pub unsafe extern "C" fn aio_cancel(fildes: c_int, aiocbp: *mut aiocb) -> c_int 
         }
     }
     settle();
-    let mut told: Vec<(Job, sigevent)> = Vec::new();
+    let mut told: Vec<Job> = Vec::new();
     let mut not_cancelled = false;
     {
         let mut state = lock();
@@ -1175,13 +1217,13 @@ pub unsafe extern "C" fn aio_cancel(fildes: c_int, aiocbp: *mut aiocb) -> c_int 
         // All of them leave the queue and end in one step under the lock, so
         // no other caller finds one that is in neither place.
         for job in cancelled {
-            told.push((job, unsafe { (*job.cb).aio_sigevent.clone() }));
             unsafe { publish(job.cb, ECANCELED, -1) };
+            told.push(job);
         }
     }
     let any = !told.is_empty();
-    for (job, event) in told {
-        unsafe { tell(job, &event, false) };
+    for job in told {
+        unsafe { tell(job, false) };
     }
     if not_cancelled {
         AIO_NOTCANCELED
