@@ -293,20 +293,13 @@ unsafe fn publish(cb: *mut aiocb, error: c_int, value: ssize_t) {
     futex_wake(&EPOCH, i32::MAX);
 }
 
-/// The request `job` has ended with `error` and `value`: published, then
-/// told as its `sigevent` and the end of its list ask. The control block is
-/// not touched after it is published (the caller may free it), so the
-/// notification is copied first.
-unsafe fn finish(job: Job, error: c_int, value: ssize_t) {
-    let event = unsafe { (*job.cb).aio_sigevent.clone() };
-    unsafe { publish(job.cb, error, value) };
-    unsafe { tell(job, &event) };
-}
-
-/// `finish` for the request that runs in the lane of `fd`. The lane is idle
-/// in the same step that publishes the end, so `aio_cancel` counts a request
-/// as running exactly as long as `aio_error` does, and never while its notice
-/// is on the way.
+/// The request that runs in the lane of `fd` has ended with `error` and
+/// `value`: published, then told as its `sigevent` and the end of its list
+/// ask. The control block is not touched after it is published (the caller
+/// may free it), so the notification is copied first. The lane is idle in the
+/// same step that publishes the end, so `aio_cancel` counts a request as
+/// running exactly as long as `aio_error` does, and never while its notice is
+/// on the way.
 unsafe fn finish_running(fd: c_int, job: Job, error: c_int, value: ssize_t) {
     let event = unsafe { (*job.cb).aio_sigevent.clone() };
     {
@@ -319,7 +312,8 @@ unsafe fn finish_running(fd: c_int, job: Job, error: c_int, value: ssize_t) {
     unsafe { tell(job, &event) };
 }
 
-/// The notices of a request whose end is published.
+/// The notices of a request whose end is published. The lock of the lanes is
+/// free: a notice makes a thread or sends a signal.
 unsafe fn tell(job: Job, event: &sigevent) {
     unsafe { notify_event(event) };
     unsafe { group_done(job.group) };
@@ -699,10 +693,11 @@ pub unsafe extern "C" fn aio_cancel(fildes: c_int, aiocbp: *mut aiocb) -> c_int 
             return AIO_ALLDONE;
         }
     }
-    let mut cancelled: Vec<Job> = Vec::new();
+    let mut told: Vec<(Job, sigevent)> = Vec::new();
     let mut not_cancelled = false;
     {
         let mut state = lock();
+        let mut cancelled: Vec<Job> = Vec::new();
         if let Some(lane) = state.lanes.iter_mut().find(|l| l.fd == fildes) {
             if aiocbp.is_null() {
                 cancelled.extend(lane.jobs.drain(..));
@@ -714,10 +709,16 @@ pub unsafe extern "C" fn aio_cancel(fildes: c_int, aiocbp: *mut aiocb) -> c_int 
                 not_cancelled = state_of(aiocbp).load(Ordering::Acquire) == RUNNING;
             }
         }
+        // All of them leave the queue and end in one step under the lock, so
+        // no other caller finds one that is in neither place.
+        for job in cancelled {
+            told.push((job, unsafe { (*job.cb).aio_sigevent.clone() }));
+            unsafe { publish(job.cb, ECANCELED, -1) };
+        }
     }
-    let any = !cancelled.is_empty();
-    for job in cancelled {
-        unsafe { finish(job, ECANCELED, -1) };
+    let any = !told.is_empty();
+    for (job, event) in told {
+        unsafe { tell(job, &event) };
     }
     if not_cancelled {
         AIO_NOTCANCELED
