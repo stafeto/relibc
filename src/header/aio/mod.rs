@@ -415,12 +415,16 @@ pub(crate) fn retire(fd: c_int) {
     let handler =
         !cfg!(feature = "break-aio-close-handler-locks") && unsafe { stafeto_in_handler() } != 0;
     if handler {
-        if marked {
+        let mut found = marked;
+        let mut passes = 0;
+        while found {
             STALE.store(true, Ordering::SeqCst);
             // A waiter in `aio_suspend` looks again and cancels the rest.
             EPOCH.fetch_add(1, Ordering::SeqCst);
             futex_wake(&EPOCH, i32::MAX);
             wait_for_number(fd, true);
+            passes += 1;
+            found = passes <= RETIRE_PASSES && mark(fd);
         }
         return;
     }
@@ -696,14 +700,17 @@ fn copy_of(fd: c_int) -> Result<c_int, c_int> {
     } else {
         F_DUPFD_PRIVATE
     };
-    let mut copy = unsafe { fcntl(fd, command, COPY_MINIMUM as c_ulonglong) };
-    if copy < 0 {
-        copy = unsafe { fcntl(fd, command, 3) };
-    }
-    if copy < 0 {
-        return Err(platform::ERRNO.get());
-    }
-    Ok(copy)
+    // The platform's call: the variadic `fcntl` reads no argument for a
+    // command it does not know. Deliberate breakage `break-aio-copy-low`: the
+    // lowest free number.
+    let minimum = if cfg!(feature = "break-aio-copy-low") {
+        0
+    } else {
+        COPY_MINIMUM as c_ulonglong
+    };
+    Sys::fcntl(fd, command, minimum)
+        .or_else(|_| Sys::fcntl(fd, command, 3))
+        .map_err(|Errno(errno)| errno)
 }
 
 /// Carries a request out on `fd`.

@@ -167,6 +167,7 @@ break-aio-close-handler-locks = []
 break-aio-copy-on-fork = []
 break-aio-close-bare-number = []
 break-aio-closed-kept = []
+break-aio-copy-low = []
 
 [profile.dev]
 panic = "abort"
