@@ -10,7 +10,7 @@ use crate::{
     c_str::{CStr, CString},
     header::{
         dirent::{closedir, opendir, readdir},
-        errno::{EACCES, ELOOP, ENOENT},
+        errno::{ENOENT, ENOTDIR},
         fnmatch::{FNM_NOESCAPE, FNM_PERIOD, fnmatch, literal_name},
         sys_stat::{S_IFDIR, S_IFLNK, S_IFMT, lstat, stat},
     },
@@ -284,32 +284,36 @@ fn join(dir: &CStr, name: &[u8]) -> CString {
     CString::new(path).unwrap()
 }
 
+/// Tells `errfunc` that the lookup of `path` failed with `errno`.
+fn report(path: &CStr, errno: c_int, flags: c_int, errfunc: GlobErrorFunc) -> Result<(), c_int> {
+    if unsafe { errfunc(path.as_ptr(), errno) } != 0 || flags & GLOB_ERR == GLOB_ERR {
+        Err(GLOB_ABORTED)
+    } else {
+        Ok(())
+    }
+}
+
 /// The match of the last component `path` of a pattern, looked up without reading the
-/// directory that holds it. A name that is not there matches nothing; a directory that may
-/// not be searched goes to `errfunc`. A symbolic link matches whether or not it leads
-/// anywhere, and one that leads nowhere goes to `errfunc` as in a directory that is read.
+/// directory that holds it. A name that is not there matches nothing; every other failure of
+/// the lookup goes to `errfunc`. A symbolic link matches whether or not it leads anywhere,
+/// and one that leads nowhere goes to `errfunc` as in a directory that is read.
 fn look_up(path: CString, flags: c_int, errfunc: GlobErrorFunc) -> Result<Option<CString>, c_int> {
     let old_errno = platform::ERRNO.get();
-    let report = |errno: c_int| {
-        platform::ERRNO.set(old_errno);
-        if unsafe { errfunc(path.as_ptr(), errno) } != 0 || flags & GLOB_ERR == GLOB_ERR {
-            Err(GLOB_ABORTED)
-        } else {
-            Ok(())
-        }
-    };
     let mut info = stat::default();
     if unsafe { lstat(path.as_ptr(), ptr::from_mut(&mut info)) } != 0 {
-        match platform::ERRNO.get() {
-            errno @ (EACCES | ELOOP) => report(errno)?,
-            _ => platform::ERRNO.set(old_errno),
+        let errno = platform::ERRNO.get();
+        platform::ERRNO.set(old_errno);
+        if !matches!(errno, ENOENT | ENOTDIR) {
+            report(&CStr::borrow(&path), errno, flags, errfunc)?;
         }
         return Ok(None);
     }
     if info.st_mode & S_IFMT == S_IFLNK {
         let mut target = stat::default();
         if unsafe { stat(path.as_ptr(), ptr::from_mut(&mut target)) } != 0 {
-            report(platform::ERRNO.get())?;
+            let errno = platform::ERRNO.get();
+            platform::ERRNO.set(old_errno);
+            report(&CStr::borrow(&path), errno, flags, errfunc)?;
         }
         info.st_mode = target.st_mode;
     }
@@ -322,18 +326,35 @@ fn look_up(path: CString, flags: c_int, errfunc: GlobErrorFunc) -> Result<Option
     Ok(Some(path))
 }
 
-/// Whether the rest of a pattern is looked for below `path`: a directory, or a path whose
-/// lookup failed in a way the levels below report.
-fn may_hold_entries(path: &CString) -> bool {
+/// What an earlier component of a pattern leads to.
+enum Below {
+    /// A directory: the rest of the pattern is looked for in it.
+    Directory,
+    /// No directory: nothing is below.
+    Nothing,
+    /// A lookup that failed, told to `errfunc`.
+    Failed,
+}
+
+/// What lies at `path`, an earlier component of a pattern.
+fn enter(path: &CStr, flags: c_int, errfunc: GlobErrorFunc) -> Result<Below, c_int> {
     let old_errno = platform::ERRNO.get();
     let mut info = stat::default();
-    let may = if unsafe { stat(path.as_ptr(), ptr::from_mut(&mut info)) } == 0 {
-        info.st_mode & S_IFMT == S_IFDIR
-    } else {
-        matches!(platform::ERRNO.get(), EACCES | ELOOP)
-    };
+    let failed = unsafe { stat(path.as_ptr(), ptr::from_mut(&mut info)) } != 0;
+    let errno = platform::ERRNO.get();
     platform::ERRNO.set(old_errno);
-    may
+    if !failed {
+        Ok(if info.st_mode & S_IFMT == S_IFDIR {
+            Below::Directory
+        } else {
+            Below::Nothing
+        })
+    } else if matches!(errno, ENOENT | ENOTDIR) {
+        Ok(Below::Nothing)
+    } else {
+        report(path, errno, flags, errfunc)?;
+        Ok(Below::Failed)
+    }
 }
 
 fn inner_glob(
@@ -420,8 +441,15 @@ fn inner_glob(
             // Only a pattern of slashes alone has an empty component: it names nothing.
         } else if last {
             matches.extend(look_up(path, flags, errfunc)?);
-        } else if may_hold_entries(&path) {
-            matches = inner_glob(&CStr::borrow(&path), &new_glob_expr, flags, errfunc)?;
+        } else {
+            match enter(&CStr::borrow(&path), flags, errfunc)? {
+                Below::Directory => {
+                    matches = inner_glob(&CStr::borrow(&path), &new_glob_expr, flags, errfunc)?;
+                }
+                Below::Nothing => {}
+                // `errfunc` has the error of this path: no ENOENT follows it.
+                Below::Failed => return Ok(matches),
+            }
         }
     } else {
         for entry in list_dir(current_dir, errfunc, flags & GLOB_ERR == GLOB_ERR)? {
