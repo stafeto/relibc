@@ -4,7 +4,9 @@
 //!
 //! A request joins the queue of its descriptor and a thread of the library
 //! carries the queue's requests out in order, one at a time; the thread ends
-//! with the queue. A request that has not begun can be cancelled. The end of
+//! with the queue. A read of a descriptor that may keep it for ever (a pipe, a
+//! socket, a terminal) has a queue of its own, so it holds back no write, also
+//! when the peer waits for that write. A request that has not begun can be cancelled. The end of
 //! a request is published in the control block (`aio_error`, `aio_return`),
 //! wakes `aio_suspend` and `lio_listio` and then notifies as the request's
 //! `sigevent` asks. The queues are not inherited by a child of `fork`.
@@ -164,6 +166,8 @@ struct Job {
 /// them out.
 struct Lane {
     fd: c_int,
+    /// The queue of the reads of a descriptor that is not `bounded`.
+    reads: bool,
     /// The slot of the lane in `SLOTS`, which also names it.
     slot: usize,
     jobs: VecDeque<Job>,
@@ -825,6 +829,8 @@ unsafe fn submit(cb: *mut aiocb, kind: Kind, group: *mut Group) -> Result<(), c_
     request.__return = -1;
     state_of(cb).store(RUNNING, Ordering::Release);
     let fd = request.aio_fildes;
+    // Deliberate breakage `break-aio-one-queue`: such a read joins the writes.
+    let reads = !cfg!(feature = "break-aio-one-queue") && kind == Kind::Read && !bounded(fd);
     let mut state = lock();
     let outstanding: usize = state
         .lanes
@@ -839,7 +845,7 @@ unsafe fn submit(cb: *mut aiocb, kind: Kind, group: *mut Group) -> Result<(), c_
     if let Some(lane) = state
         .lanes
         .iter_mut()
-        .find(|l| l.fd == fd && !closed(l.slot))
+        .find(|l| l.fd == fd && l.reads == reads && !closed(l.slot))
     {
         lane.jobs.push_back(job);
         return Ok(());
@@ -857,6 +863,7 @@ unsafe fn submit(cb: *mut aiocb, kind: Kind, group: *mut Group) -> Result<(), c_
     jobs.push_back(job);
     state.lanes.push(Lane {
         fd,
+        reads,
         slot,
         jobs,
         running: false,
@@ -1097,14 +1104,13 @@ pub unsafe extern "C" fn aio_cancel(fildes: c_int, aiocbp: *mut aiocb) -> c_int 
     {
         let mut state = lock();
         let mut cancelled: Vec<Job> = Vec::new();
-        if let Some(lane) = state
-            .lanes
-            .iter_mut()
-            .find(|l| l.fd == fildes && !closed(l.slot))
-        {
+        for lane in &mut state.lanes {
+            if lane.fd != fildes || closed(lane.slot) {
+                continue;
+            }
             if aiocbp.is_null() {
                 cancelled.extend(lane.jobs.drain(..));
-                not_cancelled = lane.running;
+                not_cancelled |= lane.running;
             } else if let Some(at) = lane.jobs.iter().position(|j| j.cb == aiocbp) {
                 cancelled.extend(lane.jobs.remove(at));
             }

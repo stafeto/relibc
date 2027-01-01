@@ -168,6 +168,8 @@ break-aio-copy-on-fork = []
 break-aio-close-bare-number = []
 break-aio-closed-kept = []
 break-aio-copy-low = []
+# And of the queues themselves and their notices.
+break-aio-one-queue = []
 
 [profile.dev]
 panic = "abort"
