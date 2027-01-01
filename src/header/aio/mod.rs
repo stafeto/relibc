@@ -50,6 +50,9 @@ use core::{
 
 #[cfg(stafeto)]
 use crate::header::pthread::with_cleanup;
+// Declared there: a declaration here would go into `aio.h`.
+#[cfg(stafeto)]
+use crate::platform::sys::{stafeto_in_handler, stafeto_sigqueue_asyncio, stafeto_track_handlers};
 use crate::{
     error::Errno,
     header::{
@@ -74,14 +77,6 @@ use crate::{
     },
     sync::{Mutex, futex_wake},
 };
-
-#[cfg(stafeto)]
-unsafe extern "C" {
-    /// Whether the calling thread runs inside a signal handler.
-    fn stafeto_in_handler() -> c_int;
-    /// The layer counts the handlers it calls from now on.
-    fn stafeto_track_handlers();
-}
 
 /// The first number of a fast socket of the layer (`<stafeto/fast.h>`).
 const FAST_BASE: c_int = 1 << 20;
@@ -637,11 +632,27 @@ const NOTICE_NAP_NS: c_long = 10_000_000;
 /// (no room in the queue of signals, no memory for the thread).
 unsafe fn send(event: &sigevent) -> bool {
     if event.sigev_notify == SIGEV_SIGNAL && event.sigev_signo != 0 {
-        platform::ERRNO.set(0);
-        return sigqueue(getpid(), event.sigev_signo, event.sigev_value) == 0
-            || platform::ERRNO.get() != EAGAIN;
+        return queue_signal(event) != Err(EAGAIN);
     }
     unsafe { notify_event_counted(event, None) }
+}
+
+/// The signal of a notice, with SI_ASYNCIO for its code.
+fn queue_signal(event: &sigevent) -> Result<(), c_int> {
+    // Deliberate breakage `break-aio-notice-code`: the code of sigqueue.
+    #[cfg(stafeto)]
+    if !cfg!(feature = "break-aio-notice-code") {
+        // The bytes of the union, as the program stored them.
+        let value = unsafe { event.sigev_value.sival_ptr } as usize as u64;
+        let result = unsafe { stafeto_sigqueue_asyncio(event.sigev_signo, value) };
+        return if result < 0 { Err(-result) } else { Ok(()) };
+    }
+    platform::ERRNO.set(0);
+    if sigqueue(getpid(), event.sigev_signo, event.sigev_value) == 0 {
+        Ok(())
+    } else {
+        Err(platform::ERRNO.get())
+    }
 }
 
 /// The notice of `event`. A refused one is tried again for a second when the

@@ -605,6 +605,15 @@ fn ret(value: isize) -> Result<isize> {
 }
 
 unsafe extern "C" {
+    /// Whether the calling thread runs inside a signal handler.
+    pub(crate) fn stafeto_in_handler() -> c_int;
+    /// The layer counts the handlers it calls from now on.
+    pub(crate) fn stafeto_track_handlers();
+    /// `sigqueue` to the caller's own process with the code SI_ASYNCIO.
+    pub(crate) fn stafeto_sigqueue_asyncio(signal: c_int, value: u64) -> c_int;
+}
+
+unsafe extern "C" {
     fn stafeto_eventfd(initval: c_uint, flags: c_int) -> c_int;
 }
 

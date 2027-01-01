@@ -171,6 +171,7 @@ break-aio-copy-low = []
 # And of the queues themselves and their notices.
 break-aio-one-queue = []
 break-aio-notice-once = []
+break-aio-notice-code = []
 
 [profile.dev]
 panic = "abort"
