@@ -159,6 +159,10 @@ break-timer-firing = []
 # Deliberate break of stafeto's tests: glob reads the directory above every component of a
 # pattern, those with no special character included.
 break-glob-reads-parents = []
+# Deliberate break (`cargo xtask posix-procs glob-break`): glob drops a slash after the last
+# component, finds nothing for "/", takes GLOB_PERIOD the other way round and calls errfunc for a
+# pattern that finds nothing.
+break-glob-old-matching = []
 # Deliberate breaks of the retirement of the queues of aio (stafeto: relibc-hello).
 break-aio-close-keeps-queue = []
 break-aio-close-no-wait = []

@@ -85,17 +85,9 @@ pub unsafe extern "C" fn glob(
 
     let glob_expr = unsafe { CStr::from_ptr(pattern) };
 
-    if glob_expr.to_bytes() == b"" {
-        return GLOB_NOMATCH;
-    }
-
-    let base_path = unsafe {
-        CStr::from_bytes_with_nul_unchecked(if glob_expr.to_bytes().first() == Some(&b'/') {
-            b"/\0"
-        } else {
-            b"\0"
-        })
-    };
+    // The slashes at the start stand in the results as the pattern has them.
+    let expr = glob_expr.to_bytes();
+    let root = expr.iter().take_while(|&&ch| ch == b'/').count();
 
     let mut pathv: Box<Vec<*mut c_char>>;
     if flags & GLOB_APPEND == GLOB_APPEND {
@@ -117,34 +109,41 @@ pub unsafe extern "C" fn glob(
         None => default_errfunc,
     };
 
-    // Do the globbing
-    let return_value = match inner_glob(&base_path, &glob_expr, flags, errfunc) {
-        Ok(mut results) => {
-            // Handle GLOB_NOCHECK and no matches
-            if results.is_empty() && flags & GLOB_NOCHECK != GLOB_NOCHECK {
-                GLOB_NOMATCH
-            } else {
-                if results.is_empty() {
-                    results.push(glob_expr.to_owned_cstring());
-                }
-
-                // Handle GLOB_NOSORT
-                if flags & GLOB_NOSORT != GLOB_NOSORT {
-                    results.sort();
-                }
-
-                unsafe {
-                    (*pglob).gl_pathc += results.len();
-                }
-
-                pathv.reserve_exact(results.len());
-                pathv.extend(results.into_iter().map(CString::into_raw));
-
-                0
-            }
+    // Do the globbing. A call that ends early keeps what it found before.
+    let mut results: Vec<CString> = Vec::new();
+    let mut return_value = if cfg!(feature = "break-glob-old-matching") && root == expr.len() {
+        0
+    } else if root == expr.len() {
+        // Slashes alone name the root; the empty pattern names nothing.
+        if root != 0 {
+            results.push(glob_expr.to_owned_cstring());
         }
-        Err(e) => e,
+        0
+    } else {
+        inner_glob(&expr[..root], &expr[root..], flags, errfunc, &mut results)
+            .err()
+            .unwrap_or(0)
     };
+
+    if results.is_empty() && return_value == 0 {
+        if flags & GLOB_NOCHECK == GLOB_NOCHECK {
+            results.push(glob_expr.to_owned_cstring());
+        } else {
+            return_value = GLOB_NOMATCH;
+        }
+    }
+
+    // Handle GLOB_NOSORT
+    if flags & GLOB_NOSORT != GLOB_NOSORT {
+        results.sort();
+    }
+
+    unsafe {
+        (*pglob).gl_pathc += results.len();
+    }
+
+    pathv.reserve_exact(results.len());
+    pathv.extend(results.into_iter().map(CString::into_raw));
 
     // add terminating NULL
     pathv.reserve_exact(1);
@@ -186,38 +185,39 @@ type GlobErrorFunc = unsafe extern "C" fn(epath: *const c_char, eerrno: c_int) -
 
 struct DirEntry {
     name: CString,
-    is_dir: bool,
+    d_type: c_uchar,
 }
+
+const DT_UNKNOWN: c_uchar = 0; // From dirent.h
+const DT_DIR: c_uchar = 4;
+const DT_LNK: c_uchar = 10;
 
 unsafe extern "C" fn default_errfunc(_epath: *const c_char, _eerrno: c_int) -> c_int {
     0
 }
 
-fn list_dir(
-    path: &CStr,
-    errfunc: GlobErrorFunc,
-    abort_on_error: bool,
-) -> Result<Vec<DirEntry>, c_int> {
-    const DT_DIR: c_uchar = 4; // From dirent.h
-    const DT_LNK: c_uchar = 10; // From dirent.h
-
+/// The entries of the directory `path`, which is empty for the current one, without "." and "..".
+/// A directory that cannot be opened or read goes to `errfunc`.
+fn list_dir(path: &[u8], flags: c_int, errfunc: GlobErrorFunc) -> Result<Vec<DirEntry>, c_int> {
     let old_errno = platform::ERRNO.get();
     let mut results: Vec<DirEntry> = Vec::new();
-    let open_path = if path.to_bytes().is_empty() {
-        unsafe { &CStr::from_bytes_with_nul_unchecked(b".\0") }
+    // The slashes that followed the directory in the pattern are no part of its name.
+    let mut length = path.len();
+    while length > 1 && path[length - 1] == b'/' {
+        length -= 1;
+    }
+    let path = c_string(&path[..length]);
+    let open_path = if path.as_bytes().is_empty() {
+        c_string(b".")
     } else {
-        path
+        path.clone()
     };
     let dir = unsafe { opendir(open_path.as_ptr()) };
 
     if dir.is_null() {
         let new_errno = platform::ERRNO.get();
         platform::ERRNO.set(old_errno);
-
-        if unsafe { errfunc(path.as_ptr(), new_errno) } != 0 || abort_on_error {
-            return Err(GLOB_ABORTED);
-        }
-
+        report(&CStr::borrow(&path), new_errno, flags, errfunc)?;
         return Ok(results);
     }
 
@@ -236,34 +236,8 @@ fn list_dir(
             continue;
         }
 
-        let is_dir: bool = unsafe {
-            if (*entry).d_type == DT_DIR {
-                true
-            } else if (*entry).d_type == DT_LNK {
-                // Resolve symbolic link
-                let mut full_path = path.to_bytes().to_vec();
-                if !full_path.is_empty() && !full_path.ends_with(b"/") {
-                    full_path.push(b'/');
-                }
-                full_path.extend_from_slice(name.as_bytes());
-                let full_path = CString::new(full_path).unwrap();
-
-                let mut link_info = stat::default();
-                if stat(full_path.as_ptr(), ptr::from_mut(&mut link_info)) != 0 {
-                    let errno = platform::ERRNO.get();
-                    platform::ERRNO.set(old_errno);
-                    if errfunc(full_path.as_ptr(), errno) != 0 || abort_on_error {
-                        closedir(Box::from_raw(dir));
-                        return Err(GLOB_ABORTED);
-                    }
-                }
-                link_info.st_mode & S_IFMT == S_IFDIR
-            } else {
-                false
-            }
-        };
-
-        results.push(DirEntry { name, is_dir });
+        let d_type = unsafe { (*entry).d_type };
+        results.push(DirEntry { name, d_type });
     }
 
     // Check if entry == NULL because of an error
@@ -274,22 +248,23 @@ fn list_dir(
     // Restore the old errno
     platform::ERRNO.set(old_errno);
 
-    if errno != 0 && (unsafe { errfunc(path.as_ptr(), errno) } != 0 || abort_on_error) {
-        return Err(GLOB_ABORTED);
+    if errno != 0 {
+        report(&CStr::borrow(&path), errno, flags, errfunc)?;
     }
 
     Ok(results)
 }
 
-/// The path of `name` in the directory `dir`, which is empty for the current one.
-fn join(dir: &CStr, name: &[u8]) -> CString {
-    let mut path = dir.to_bytes().to_vec();
-    if !path.is_empty() && !path.ends_with(b"/") {
-        path.push(b'/');
-    }
-    path.extend_from_slice(name);
-    // Neither part holds a NUL.
-    CString::new(path).unwrap()
+fn c_string(path: &[u8]) -> CString {
+    // The paths are made of names and of parts of the pattern: none holds a NUL.
+    CString::new(path.to_vec()).unwrap()
+}
+
+/// `path` followed by `more`.
+fn join(path: &[u8], more: &[u8]) -> Vec<u8> {
+    let mut joined = path.to_vec();
+    joined.extend_from_slice(more);
+    joined
 }
 
 /// Tells `errfunc` that the lookup of `path` failed with `errno`.
@@ -301,13 +276,24 @@ fn report(path: &CStr, errno: c_int, flags: c_int, errfunc: GlobErrorFunc) -> Re
     }
 }
 
-/// The match of the last component `path` of a pattern, looked up without reading the
-/// directory that holds it. A name that is not there matches nothing; every other failure of
-/// the lookup goes to `errfunc`. A symbolic link matches whether or not it leads anywhere,
-/// and one that leads nowhere goes to `errfunc` as in a directory that is read.
-fn look_up(path: CString, flags: c_int, errfunc: GlobErrorFunc) -> Result<Option<CString>, c_int> {
+/// Whether `path` leads to a directory, a symbolic link followed. A failure is no error here.
+fn leads_to_directory(path: &[u8]) -> bool {
     let old_errno = platform::ERRNO.get();
     let mut info = stat::default();
+    let path = c_string(path);
+    let found = unsafe { stat(path.as_ptr(), ptr::from_mut(&mut info)) } == 0;
+    platform::ERRNO.set(old_errno);
+    found && info.st_mode & S_IFMT == S_IFDIR
+}
+
+/// The match of the last component `path` of a pattern, looked up without reading the directory
+/// that holds it. A name that is not there matches nothing; every other failure of the lookup
+/// goes to `errfunc`. A symbolic link matches whether or not it leads anywhere: where it leads is
+/// asked for GLOB_MARK alone.
+fn look_up(path: &[u8], flags: c_int, errfunc: GlobErrorFunc) -> Result<Option<CString>, c_int> {
+    let old_errno = platform::ERRNO.get();
+    let mut info = stat::default();
+    let path = c_string(path);
     if unsafe { lstat(path.as_ptr(), ptr::from_mut(&mut info)) } != 0 {
         let errno = platform::ERRNO.get();
         platform::ERRNO.set(old_errno);
@@ -316,120 +302,89 @@ fn look_up(path: CString, flags: c_int, errfunc: GlobErrorFunc) -> Result<Option
         }
         return Ok(None);
     }
-    if info.st_mode & S_IFMT == S_IFLNK {
-        let mut target = stat::default();
-        if unsafe { stat(path.as_ptr(), ptr::from_mut(&mut target)) } != 0 {
-            let errno = platform::ERRNO.get();
-            platform::ERRNO.set(old_errno);
-            report(&CStr::borrow(&path), errno, flags, errfunc)?;
-        }
-        info.st_mode = target.st_mode;
-    }
     platform::ERRNO.set(old_errno);
-    if flags & GLOB_MARK == GLOB_MARK && info.st_mode & S_IFMT == S_IFDIR {
+    let directory = match info.st_mode & S_IFMT {
+        S_IFDIR => true,
+        S_IFLNK if flags & GLOB_MARK == GLOB_MARK => leads_to_directory(path.as_bytes()),
+        _ => false,
+    };
+    if flags & GLOB_MARK == GLOB_MARK && directory {
         let mut marked = path.into_bytes();
         marked.push(b'/');
-        return Ok(Some(CString::new(marked).unwrap()));
+        return Ok(Some(c_string(&marked)));
     }
     Ok(Some(path))
 }
 
-/// What an earlier component of a pattern leads to.
-enum Below {
-    /// A directory: the rest of the pattern is looked for in it.
-    Directory,
-    /// No directory: nothing is below.
-    Nothing,
-    /// A lookup that failed, told to `errfunc`.
-    Failed,
-}
-
-/// What lies at `path`, an earlier component of a pattern.
-fn enter(path: &CStr, flags: c_int, errfunc: GlobErrorFunc) -> Result<Below, c_int> {
+/// Whether the directory that the rest of a pattern, or the slash after it, asks for is at
+/// `path`: a failed lookup other than for a name that is not there goes to `errfunc`.
+fn enter(path: &[u8], flags: c_int, errfunc: GlobErrorFunc) -> Result<bool, c_int> {
     let old_errno = platform::ERRNO.get();
     let mut info = stat::default();
+    let path = c_string(path);
     let failed = unsafe { stat(path.as_ptr(), ptr::from_mut(&mut info)) } != 0;
     let errno = platform::ERRNO.get();
     platform::ERRNO.set(old_errno);
     if !failed {
-        Ok(if info.st_mode & S_IFMT == S_IFDIR {
-            Below::Directory
-        } else {
-            Below::Nothing
-        })
-    } else if matches!(errno, ENOENT | ENOTDIR) {
-        Ok(Below::Nothing)
+        Ok(info.st_mode & S_IFMT == S_IFDIR)
     } else {
-        report(path, errno, flags, errfunc)?;
-        Ok(Below::Failed)
+        if !matches!(errno, ENOENT | ENOTDIR) {
+            report(&CStr::borrow(&path), errno, flags, errfunc)?;
+        }
+        Ok(false)
     }
 }
 
+/// Adds to `found` the matches of `expr`, which begins with no slash, below the directory `dir`:
+/// empty for the current one, else ending in a slash.
 fn inner_glob(
-    current_dir: &CStr,
-    glob_expr: &CStr,
+    dir: &[u8],
+    expr: &[u8],
     flags: c_int,
     errfunc: GlobErrorFunc,
-) -> Result<Vec<CString>, c_int> {
-    let mut pattern: Vec<u8> = Vec::new();
-
-    // Remove any '/' chars at the start of the expression
-    let glob_expr = {
-        let mut expr = glob_expr.to_bytes_with_nul();
-        while expr.first() == Some(&b'/') {
-            expr = &expr[1..];
-        }
-        unsafe { CStr::from_bytes_with_nul_unchecked(expr) }
-    };
-
-    // Get the next section of the glob expression (up to non-escaped '/')
-    let glob_iter = glob_expr.to_bytes();
+    found: &mut Vec<CString>,
+) -> Result<(), c_int> {
+    // The first component ends at the first '/' that no backslash escapes. A backslash is an
+    // ordinary character in brackets.
     let mut in_bracket = false;
     let mut escaped = false;
-    let mut glob_consumed = 0;
+    let mut end = expr.len();
 
-    for ch in glob_iter {
-        // Don't consume nul
-        if ch == &b'\0' {
+    for (at, &ch) in expr.iter().enumerate() {
+        if ch == b'/' && !escaped {
+            end = at;
             break;
         }
 
-        glob_consumed += 1;
-
-        if ch == &b'/' && !escaped {
-            break;
-        }
-
-        if ch == &b'[' && !escaped {
+        if ch == b'[' && !escaped {
             in_bracket = true;
-        } else if ch == &b']' {
-            // '\' is a normal character in brackets so doesn't escape
+        } else if ch == b']' {
             in_bracket = false;
         }
 
         escaped =
-            ch == &b'\\' && !in_bracket && !escaped && (flags & GLOB_NOESCAPE != GLOB_NOESCAPE);
-
-        pattern.push(*ch);
+            ch == b'\\' && !in_bracket && !escaped && (flags & GLOB_NOESCAPE != GLOB_NOESCAPE);
     }
 
-    // Needs to be C-string
-    pattern.push(b'\0');
-
-    let new_glob_expr = unsafe {
-        CStr::from_bytes_with_nul_unchecked(&glob_expr.to_bytes_with_nul()[glob_consumed..])
-    };
+    let component = &expr[..end];
+    // The slashes after it ask for a directory and stand in the results as they are.
+    let slashes = expr[end..].iter().take_while(|&&ch| ch == b'/').count();
+    let mut separator = &expr[end..end + slashes];
+    let rest = &expr[end + slashes..];
+    if cfg!(feature = "break-glob-old-matching") && rest.is_empty() {
+        separator = &expr[expr.len()..];
+    }
+    let last = separator.is_empty();
 
     let mut fnmatch_flags = 0;
     if flags & GLOB_NOESCAPE == GLOB_NOESCAPE {
         fnmatch_flags |= FNM_NOESCAPE;
     }
-    if flags & GLOB_PERIOD == GLOB_PERIOD {
+    // A leading period is matched by a wildcard with GLOB_PERIOD alone.
+    if (flags & GLOB_PERIOD == GLOB_PERIOD) == cfg!(feature = "break-glob-old-matching") {
         fnmatch_flags |= FNM_PERIOD;
     }
 
-    let mut matches: Vec<CString> = Vec::new();
-    let component = &pattern[..pattern.len() - 1];
     let name = if cfg!(feature = "break-glob-reads-parents") {
         None
     } else {
@@ -439,73 +394,56 @@ fn inner_glob(
     if let Some(name) = name {
         // A component with no special character names its file. The directory above it is
         // looked through and never read, so the right to search it is enough.
-        let path = join(current_dir, &name);
-        let last = new_glob_expr.to_bytes().is_empty();
-        // "." and ".." are in every directory: what follows them speaks for itself.
-        if !last && (name == b"." || name == b"..") {
-            return inner_glob(&CStr::borrow(&path), &new_glob_expr, flags, errfunc);
+        let path = join(dir, &name);
+        if last {
+            found.extend(look_up(&path, flags, errfunc)?);
+            return Ok(());
         }
-        if component.is_empty() {
-            // Only a pattern of slashes alone has an empty component: it names nothing.
-        } else if last {
-            matches.extend(look_up(path, flags, errfunc)?);
-        } else {
-            match enter(&CStr::borrow(&path), flags, errfunc)? {
-                Below::Directory => {
-                    matches = inner_glob(&CStr::borrow(&path), &new_glob_expr, flags, errfunc)?;
-                }
-                Below::Nothing => {}
-                // `errfunc` has the error of this path: no ENOENT follows it.
-                Below::Failed => return Ok(matches),
+        // "." and ".." are in every directory: what follows them speaks for itself.
+        let dots = !rest.is_empty() && (name == b"." || name == b"..");
+        if dots || enter(&path, flags, errfunc)? {
+            let path = join(&path, separator);
+            if rest.is_empty() {
+                found.push(c_string(&path));
+            } else {
+                inner_glob(&path, rest, flags, errfunc, found)?;
             }
         }
     } else {
-        for entry in list_dir(current_dir, errfunc, flags & GLOB_ERR == GLOB_ERR)? {
-            // If we still have pattern to match ignore non-directories
-            if !new_glob_expr.to_bytes().is_empty() && !entry.is_dir {
+        let pattern = c_string(component);
+        for entry in list_dir(dir, flags, errfunc)? {
+            if unsafe { fnmatch(pattern.as_ptr(), entry.name.as_ptr(), fnmatch_flags) } != 0 {
                 continue;
             }
-
-            let mut path = current_dir.to_bytes().to_vec();
-
-            if path != b"" && !path.ends_with(b"/") {
-                path.push(b'/');
-            }
-            path.extend_from_slice(entry.name.as_bytes());
-
-            if flags & GLOB_MARK == GLOB_MARK && new_glob_expr.to_bytes() == b"" && entry.is_dir {
-                path.push(b'/');
-            }
-
-            // This shouldn't ever panic, we know the vec has no nul bytes
-            let path = CString::new(path).unwrap();
-
-            if unsafe {
-                fnmatch(
-                    pattern.as_ptr().cast::<c_char>(),
-                    entry.name.as_ptr(),
-                    fnmatch_flags,
-                )
-            } == 0
-            {
-                if entry.is_dir && new_glob_expr.to_bytes() != b"" {
-                    let new_matches =
-                        inner_glob(&CStr::borrow(&path), &new_glob_expr, flags, errfunc)?;
-                    matches.extend(new_matches);
-                } else {
-                    matches.push(path);
+            let mut path = join(dir, entry.name.as_bytes());
+            let link = matches!(entry.d_type, DT_LNK | DT_UNKNOWN);
+            if last {
+                if flags & GLOB_MARK == GLOB_MARK
+                    && (entry.d_type == DT_DIR || link && leads_to_directory(&path))
+                {
+                    path.push(b'/');
                 }
+                found.push(c_string(&path));
+                continue;
+            }
+            if !(entry.d_type == DT_DIR || link && enter(&path, flags, errfunc)?) {
+                continue;
+            }
+            path.extend_from_slice(separator);
+            if rest.is_empty() {
+                found.push(c_string(&path));
+            } else {
+                inner_glob(&path, rest, flags, errfunc, found)?;
             }
         }
     }
 
-    // It is an error if we don't find a directory when we expect one
-    if matches.is_empty() && !new_glob_expr.to_bytes().is_empty() {
-        let path = join(current_dir, component);
-        if unsafe { errfunc(path.as_ptr(), ENOENT) } != 0 || flags & GLOB_ERR == GLOB_ERR {
-            return Err(GLOB_ABORTED);
-        }
+    // The errfunc of a directory that cannot be read has had its call: a pattern that finds
+    // nothing is no error.
+    if cfg!(feature = "break-glob-old-matching") && found.is_empty() && !rest.is_empty() {
+        let path = c_string(&join(dir, component));
+        report(&CStr::borrow(&path), ENOENT, flags, errfunc)?;
     }
 
-    Ok(matches)
+    Ok(())
 }
