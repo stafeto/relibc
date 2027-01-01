@@ -300,7 +300,28 @@ unsafe fn publish(cb: *mut aiocb, error: c_int, value: ssize_t) {
 unsafe fn finish(job: Job, error: c_int, value: ssize_t) {
     let event = unsafe { (*job.cb).aio_sigevent.clone() };
     unsafe { publish(job.cb, error, value) };
-    unsafe { notify_event(&event) };
+    unsafe { tell(job, &event) };
+}
+
+/// `finish` for the request that runs in the lane of `fd`. The lane is idle
+/// in the same step that publishes the end, so `aio_cancel` counts a request
+/// as running exactly as long as `aio_error` does, and never while its notice
+/// is on the way.
+unsafe fn finish_running(fd: c_int, job: Job, error: c_int, value: ssize_t) {
+    let event = unsafe { (*job.cb).aio_sigevent.clone() };
+    {
+        let mut state = lock();
+        if let Some(lane) = state.lanes.iter_mut().find(|l| l.fd == fd) {
+            lane.running = false;
+        }
+        unsafe { publish(job.cb, error, value) };
+    }
+    unsafe { tell(job, &event) };
+}
+
+/// The notices of a request whose end is published.
+unsafe fn tell(job: Job, event: &sigevent) {
+    unsafe { notify_event(event) };
     unsafe { group_done(job.group) };
 }
 
@@ -366,7 +387,8 @@ unsafe fn transfer(cb: *mut aiocb, kind: Kind) -> (c_int, ssize_t) {
     }
 }
 
-unsafe fn carry_out(job: Job) {
+/// Carries out the request that runs in the lane of `fd`.
+unsafe fn carry_out(fd: c_int, job: Job) {
     let (error, value) = match job.kind {
         Kind::Read | Kind::Write => unsafe { transfer(job.cb, job.kind) },
         Kind::Sync | Kind::DataSync => {
@@ -383,7 +405,7 @@ unsafe fn carry_out(job: Job) {
             }
         }
     };
-    unsafe { finish(job, error, value) };
+    unsafe { finish_running(fd, job, error, value) };
 }
 
 /// The thread of a lane: its requests in order, and the end of the lane
@@ -408,11 +430,7 @@ extern "C" fn worker(arg: *mut c_void) -> *mut c_void {
                 }
             }
         };
-        unsafe { carry_out(job) };
-        let mut state = lock();
-        if let Some(lane) = state.lanes.iter_mut().find(|l| l.fd == fd) {
-            lane.running = false;
-        }
+        unsafe { carry_out(fd, job) };
     }
 }
 
@@ -692,8 +710,8 @@ pub unsafe extern "C" fn aio_cancel(fildes: c_int, aiocbp: *mut aiocb) -> c_int 
             } else if let Some(at) = lane.jobs.iter().position(|j| j.cb == aiocbp) {
                 cancelled.extend(lane.jobs.remove(at));
             } else {
-                // It is the one that runs.
-                not_cancelled = true;
+                // It is the one that runs, or it has ended since the look above.
+                not_cancelled = state_of(aiocbp).load(Ordering::Acquire) == RUNNING;
             }
         }
     }
