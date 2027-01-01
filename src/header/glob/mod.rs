@@ -335,18 +335,57 @@ fn enter(path: &[u8], flags: c_int, errfunc: GlobErrorFunc) -> Result<bool, c_in
     }
 }
 
+/// A directory that `inner_glob` has yet to go through: `path` and the slashes `separator` after
+/// it, and the part of the pattern that is matched below them.
+struct Pending<'a> {
+    path: Vec<u8>,
+    separator: &'a [u8],
+    expr: &'a [u8],
+    /// The path names a link, or its type is unknown: look whether it leads to a directory.
+    look: bool,
+}
+
 /// Adds to `found` the matches of `expr`, which begins with no slash, below the directory `dir`:
-/// empty for the current one, else ending in a slash. Components with no special character are
-/// walked in a loop; only a wildcard component goes one call deeper, so that a pattern of many "."
-/// components takes no more of the stack than a short one.
+/// empty for the current one, else ending in a slash. The directories yet to go through wait on a
+/// list, the next one last: a pattern of many components takes no more of the stack than a short
+/// one.
 fn inner_glob(
     dir: &[u8],
-    mut expr: &[u8],
+    expr: &[u8],
     flags: c_int,
     errfunc: GlobErrorFunc,
     found: &mut Vec<CString>,
 ) -> Result<(), c_int> {
-    let mut dir = dir.to_vec();
+    let mut pending = Vec::new();
+    pending.push(Pending {
+        path: dir.to_vec(),
+        separator: b"",
+        expr,
+        look: false,
+    });
+    while let Some(next) = pending.pop() {
+        if next.look && !enter(&next.path, flags, errfunc)? {
+            continue;
+        }
+        let from = pending.len();
+        let dir = join(&next.path, next.separator);
+        walk(dir, next.expr, flags, errfunc, found, &mut pending)?;
+        // The matches of one component are gone through in the order of the listing.
+        pending[from..].reverse();
+    }
+    Ok(())
+}
+
+/// Matches `expr` below `dir` up to its first wildcard component, and leaves the directories
+/// that component matches on `pending`.
+fn walk<'a>(
+    mut dir: Vec<u8>,
+    mut expr: &'a [u8],
+    flags: c_int,
+    errfunc: GlobErrorFunc,
+    found: &mut Vec<CString>,
+    pending: &mut Vec<Pending<'a>>,
+) -> Result<(), c_int> {
     loop {
         // The walk ends where the path passes PATH_MAX.
         if dir.len() >= PATH_MAX {
@@ -438,14 +477,19 @@ fn inner_glob(
                     found.push(c_string(&path));
                     continue;
                 }
-                if !(entry.d_type == DT_DIR || link && enter(&path, flags, errfunc)?) {
+                if !(entry.d_type == DT_DIR || link) {
                     continue;
                 }
-                path.extend_from_slice(separator);
-                if rest.is_empty() {
+                if !rest.is_empty() {
+                    pending.push(Pending {
+                        path,
+                        separator,
+                        expr: rest,
+                        look: link,
+                    });
+                } else if !link || enter(&path, flags, errfunc)? {
+                    path.extend_from_slice(separator);
                     found.push(c_string(&path));
-                } else {
-                    inner_glob(&path, rest, flags, errfunc, found)?;
                 }
             }
         }
