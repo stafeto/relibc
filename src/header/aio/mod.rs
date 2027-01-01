@@ -62,13 +62,15 @@ use crate::{
             sigfillset, sigqueue, sigval,
         },
         sys_stat::{S_IFBLK, S_IFDIR, S_IFMT, S_IFREG, fstat, stat},
-        time::{CLOCK_MONOTONIC, timespec},
+        time::{CLOCK_MONOTONIC, nanosleep, timespec},
         unistd::{fdatasync, fsync, getpid, pread, pwrite, read, write},
     },
     out::Out,
     platform::{
         self, Pal, Sys,
-        types::{c_char, c_int, c_ulonglong, c_void, off_t, pid_t, pthread_t, size_t, ssize_t},
+        types::{
+            c_char, c_int, c_long, c_ulonglong, c_void, off_t, pid_t, pthread_t, size_t, ssize_t,
+        },
     },
     sync::{Mutex, futex_wake},
 };
@@ -381,7 +383,7 @@ fn sweep() {
         }
     }
     for (job, event) in told {
-        unsafe { tell(job, &event) };
+        unsafe { tell(job, &event, false) };
     }
     unsafe { pthread_sigmask(SIG_SETMASK, &before, ptr::null_mut()) };
 }
@@ -616,23 +618,62 @@ unsafe fn finish_running(slot: usize, job: Job, error: c_int, value: ssize_t) {
         unsafe { publish(job.cb, error, value) };
         set_running(slot, IDLE);
     }
-    unsafe { tell(job, &event) };
+    unsafe { tell(job, &event, true) };
 }
 
 /// The notices of a request whose end is published. The lock of the lanes is
 /// free: a notice makes a thread or sends a signal.
-unsafe fn tell(job: Job, event: &sigevent) {
-    unsafe { notify_event(event) };
-    unsafe { group_done(job.group) };
+unsafe fn tell(job: Job, event: &sigevent, patient: bool) {
+    unsafe { deliver(event, patient) };
+    unsafe { group_done(job.group, patient) };
 }
 
-unsafe fn group_done(group: *mut Group) {
+/// How many times the thread of a queue asks for a notice the system refuses
+/// for the moment, `NOTICE_NAP_NS` apart: a second in all.
+const NOTICE_TRIES: u32 = 100;
+const NOTICE_NAP_NS: c_long = 10_000_000;
+
+/// One try of a notice: false when the system refused it and may take it later
+/// (no room in the queue of signals, no memory for the thread).
+unsafe fn send(event: &sigevent) -> bool {
+    if event.sigev_notify == SIGEV_SIGNAL && event.sigev_signo != 0 {
+        platform::ERRNO.set(0);
+        return sigqueue(getpid(), event.sigev_signo, event.sigev_value) == 0
+            || platform::ERRNO.get() != EAGAIN;
+    }
+    unsafe { notify_event_counted(event, None) }
+}
+
+/// The notice of `event`. A refused one is tried again for a second when the
+/// caller is the thread of a queue (`patient`); a program's own thread, in
+/// `aio_cancel`, `close` or `lio_listio`, tries once. After that the notice is
+/// lost, and `aio_error` still tells the end.
+unsafe fn deliver(event: &sigevent, patient: bool) {
+    // Deliberate breakage `break-aio-notice-once`.
+    let tries = if patient && !cfg!(feature = "break-aio-notice-once") {
+        NOTICE_TRIES
+    } else {
+        1
+    };
+    for tried in 1..=tries {
+        if unsafe { send(event) } || tried == tries {
+            return;
+        }
+        let nap = timespec {
+            tv_sec: 0,
+            tv_nsec: NOTICE_NAP_NS,
+        };
+        unsafe { nanosleep(&nap, ptr::null_mut()) };
+    }
+}
+
+unsafe fn group_done(group: *mut Group, patient: bool) {
     if group.is_null() {
         return;
     }
     if unsafe { (*group).left.fetch_sub(1, Ordering::AcqRel) } == 1 {
         let group = unsafe { Box::from_raw(group) };
-        unsafe { notify_event(&group.event) };
+        unsafe { deliver(&group.event, patient) };
     }
 }
 
@@ -804,7 +845,7 @@ extern "C" fn worker(arg: *mut c_void) -> *mut c_void {
             Some((fd, job)) => unsafe { carry_out(slot, fd, job) },
             None => {
                 for (job, event) in told {
-                    unsafe { tell(job, &event) };
+                    unsafe { tell(job, &event, true) };
                 }
                 return ptr::null_mut();
             }
@@ -1014,7 +1055,7 @@ pub unsafe extern "C" fn lio_listio(
             }
         }
     }
-    unsafe { group_done(group) };
+    unsafe { group_done(group, false) };
     if mode == LIO_WAIT {
         for request in &queued {
             loop {
@@ -1129,7 +1170,7 @@ pub unsafe extern "C" fn aio_cancel(fildes: c_int, aiocbp: *mut aiocb) -> c_int 
     }
     let any = !told.is_empty();
     for (job, event) in told {
-        unsafe { tell(job, &event) };
+        unsafe { tell(job, &event, false) };
     }
     if not_cancelled {
         AIO_NOTCANCELED

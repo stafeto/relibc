@@ -170,6 +170,7 @@ break-aio-closed-kept = []
 break-aio-copy-low = []
 # And of the queues themselves and their notices.
 break-aio-one-queue = []
+break-aio-notice-once = []
 
 [profile.dev]
 panic = "abort"
