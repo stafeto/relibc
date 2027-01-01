@@ -626,6 +626,18 @@ unsafe fn publish(cb: *mut aiocb, error: c_int, value: ssize_t) {
     futex_wake(&EPOCH, i32::MAX);
 }
 
+/// A request of a list that was not queued: its end, which wakes the waiters as
+/// any end does.
+unsafe fn refused(cb: *mut aiocb, error: c_int) {
+    // Deliberate breakage `break-aio-refused-silent`: the waiters sleep on.
+    if cfg!(feature = "break-aio-refused-silent") {
+        unsafe { (*cb).__return = -1 };
+        state_of(cb).store(ENDED + error, Ordering::Release);
+        return;
+    }
+    unsafe { publish(cb, error, -1) };
+}
+
 /// The request that runs in the lane of `slot` has ended with `error` and
 /// `value`: published, then told as its `sigevent` and the end of its list
 /// ask. The control block is not touched after it is published (the caller
@@ -1079,10 +1091,7 @@ pub unsafe extern "C" fn lio_listio(
             LIO_WRITE => Kind::Write,
             _ => {
                 // The block tells of the error; the list goes on.
-                unsafe {
-                    (*request).__return = -1;
-                    state_of(request).store(ENDED + EINVAL, Ordering::Release);
-                }
+                unsafe { refused(request, EINVAL) };
                 failed = true;
                 continue;
             }
@@ -1096,10 +1105,7 @@ pub unsafe extern "C" fn lio_listio(
                 if !group.is_null() {
                     unsafe { (*group).left.fetch_sub(1, Ordering::AcqRel) };
                 }
-                unsafe {
-                    (*request).__return = -1;
-                    state_of(request).store(ENDED + errno, Ordering::Release);
-                }
+                unsafe { refused(request, errno) };
                 if errno == EAGAIN {
                     again = true;
                 } else {

@@ -173,6 +173,7 @@ break-aio-one-queue = []
 break-aio-notice-once = []
 break-aio-notice-code = []
 break-aio-attr-by-pointer = []
+break-aio-refused-silent = []
 
 [profile.dev]
 panic = "abort"
