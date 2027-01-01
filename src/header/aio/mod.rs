@@ -8,12 +8,26 @@
 //! a request is published in the control block (`aio_error`, `aio_return`),
 //! wakes `aio_suspend` and `lio_listio` and then notifies as the request's
 //! `sigevent` asks. The queues are not inherited by a child of `fork`.
+//!
+//! `close`, `dup2` and `dup3` retire the queue of the number before it changes
+//! hands (`retire`): the requests that have not begun end with ECANCELED, and
+//! the one that runs ends on its own file. For a regular file, a block device,
+//! a directory and a fast socket the call waits for that request, which ends
+//! in bounded time. Any other descriptor (a pipe, a socket, a terminal) may
+//! keep a request for ever, so that request runs on a duplicate of its own.
+//! A file that is waited for has no duplicate: the close of any descriptor of
+//! a file drops the record locks the process holds on it.
+//!
+//! `close` is async-signal-safe. In a signal handler it takes no lock and
+//! makes no memory call: it marks the queue, waits on the word of the running
+//! request, and the thread of the queue cancels the rest when it comes to
+//! them, after the running request has ended.
 
 use alloc::{boxed::Box, collections::VecDeque, vec::Vec};
 use core::{
     mem::MaybeUninit,
     ptr,
-    sync::atomic::{AtomicI32, AtomicU32, AtomicUsize, Ordering},
+    sync::atomic::{AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering},
 };
 
 #[cfg(stafeto)]
@@ -23,22 +37,39 @@ use crate::{
     header::{
         bits_sigset_t::sigset_t,
         errno::{EAGAIN, EBADF, ECANCELED, EINPROGRESS, EINTR, EINVAL, EIO, ESPIPE, ETIMEDOUT},
-        fcntl::{F_GETFL, O_APPEND, O_DSYNC, O_SYNC, fcntl},
-        pthread::{pthread_create, pthread_detach},
+        fcntl::{
+            F_DUPFD_CLOEXEC, F_DUPFD_CLOFORK, F_GETFL, F_SETFD, FD_CLOEXEC, FD_CLOFORK, O_APPEND,
+            O_DSYNC, O_SYNC, fcntl,
+        },
+        pthread::{
+            PTHREAD_CANCEL_DISABLE, pthread_create, pthread_detach, pthread_setcancelstate,
+        },
         signal::{
             SIG_BLOCK, SIGEV_SIGNAL, SIGEV_THREAD, pthread_sigmask, sigevent, sigfillset, sigqueue,
             sigval,
         },
+        sys_stat::{S_IFBLK, S_IFDIR, S_IFMT, S_IFREG, fstat, stat},
         time::{CLOCK_MONOTONIC, timespec},
         unistd::{fdatasync, fsync, getpid, pread, pwrite, read, write},
     },
     out::Out,
     platform::{
         self, Pal, Sys,
-        types::{c_char, c_int, c_void, off_t, pid_t, pthread_t, size_t, ssize_t},
+        types::{c_char, c_int, c_ulonglong, c_void, off_t, pid_t, pthread_t, size_t, ssize_t},
     },
     sync::{Mutex, futex_wake},
 };
+
+#[cfg(stafeto)]
+unsafe extern "C" {
+    /// Whether the calling thread runs inside a signal handler.
+    fn stafeto_in_handler() -> c_int;
+    /// The layer counts the handlers it calls from now on.
+    fn stafeto_track_handlers();
+}
+
+/// The first number of a fast socket of the layer (`<stafeto/fast.h>`).
+const FAST_BASE: c_int = 1 << 20;
 
 pub const AIO_CANCELED: c_int = 0;
 pub const AIO_NOTCANCELED: c_int = 1;
@@ -122,6 +153,8 @@ struct Job {
 /// them out.
 struct Lane {
     fd: c_int,
+    /// The slot of the lane in `SLOTS`, which also names it.
+    slot: usize,
     jobs: VecDeque<Job>,
     /// A request of the lane has begun and has not ended.
     running: bool,
@@ -143,6 +176,190 @@ static STATE: Mutex<State> = Mutex::new(State {
     owner: 0,
 });
 
+/// What `close` reads of a lane with no lock.
+struct Slot {
+    /// `FREE`, or `IN_USE` with the number of the lane and a serial, and
+    /// `CLOSED` once the number was retired.
+    word: AtomicU64,
+    /// How the request that runs holds the number.
+    running: AtomicU32,
+}
+
+const FREE: u64 = 0;
+const IN_USE: u64 = 1 << 62;
+const CLOSED: u64 = 1 << 63;
+
+// The states of `Slot::running`.
+/// No request runs, or the one that runs is on a duplicate of its own.
+const IDLE: u32 = 0;
+/// A request has begun and the kind of its descriptor is not known yet.
+const STARTING: u32 = 1;
+/// The request that runs uses the number.
+const ON_NUMBER: u32 = 2;
+/// The request is done with the number; its end is not published yet.
+const ENDING: u32 = 3;
+
+/// The lanes at most: those of the requests that are outstanding, and those
+/// whose threads are about to end.
+const SLOT_COUNT: usize = 2 * AIO_MAX as usize;
+
+static SLOTS: [Slot; SLOT_COUNT] = [const {
+    Slot {
+        word: AtomicU64::new(FREE),
+        running: AtomicU32::new(IDLE),
+    }
+}; SLOT_COUNT];
+
+/// The slots in use: zero in a program that never used this module, which
+/// pays one load of this word for `close`, `dup2` and `dup3`.
+static LIVE: AtomicUsize = AtomicUsize::new(0);
+
+static SERIAL: AtomicU32 = AtomicU32::new(0);
+
+/// The minimum number of the duplicate of a running request: above the
+/// numbers a program counts on, where the limit of the process allows.
+const COPY_MINIMUM: c_int = 512;
+
+fn closed(slot: usize) -> bool {
+    SLOTS[slot].word.load(Ordering::SeqCst) & CLOSED != 0
+}
+
+fn set_running(slot: usize, state: u32) {
+    SLOTS[slot].running.store(state, Ordering::SeqCst);
+    futex_wake(&SLOTS[slot].running, i32::MAX);
+}
+
+/// A free slot for the lane of `fd`, marked in use. The caller holds the lock
+/// of the lanes.
+fn take_slot(fd: c_int) -> Option<usize> {
+    let at = SLOTS
+        .iter()
+        .position(|s| s.word.load(Ordering::Relaxed) == FREE)?;
+    let serial = u64::from(SERIAL.fetch_add(1, Ordering::Relaxed) & 0x3fff_ffff);
+    SLOTS[at].running.store(IDLE, Ordering::Relaxed);
+    LIVE.fetch_add(1, Ordering::SeqCst);
+    SLOTS[at]
+        .word
+        .store(IN_USE | serial << 32 | u64::from(fd as u32), Ordering::SeqCst);
+    Some(at)
+}
+
+/// The slot of a lane that is gone. The caller holds the lock of the lanes.
+fn free_slot(slot: usize) {
+    SLOTS[slot].word.store(FREE, Ordering::SeqCst);
+    set_running(slot, IDLE);
+    LIVE.fetch_sub(1, Ordering::SeqCst);
+}
+
+fn free_all_slots() {
+    for slot in &SLOTS {
+        slot.word.store(FREE, Ordering::SeqCst);
+        slot.running.store(IDLE, Ordering::SeqCst);
+    }
+    LIVE.store(0, Ordering::SeqCst);
+}
+
+/// Takes the requests that have not begun out of `jobs` and ends them with
+/// ECANCELED. The notices go to `told`, for after the lock.
+unsafe fn cancel_queued(jobs: &mut VecDeque<Job>, told: &mut Vec<(Job, sigevent)>) {
+    while let Some(job) = jobs.pop_front() {
+        told.push((job, unsafe { (*job.cb).aio_sigevent.clone() }));
+        unsafe { publish(job.cb, ECANCELED, -1) };
+    }
+}
+
+/// Whether any queue exists.
+#[cfg(stafeto)]
+pub(crate) fn in_use() -> bool {
+    LIVE.load(Ordering::SeqCst) != 0
+}
+
+/// `close`, `dup2` and `dup3`, before the number `fd` changes hands.
+#[cfg(stafeto)]
+pub(crate) fn retire(fd: c_int) {
+    if LIVE.load(Ordering::SeqCst) == 0 {
+        return;
+    }
+    // Deliberate breakage `break-aio-close-keeps-queue`: the queue of the
+    // number stays as it is.
+    if cfg!(feature = "break-aio-close-keeps-queue") {
+        return;
+    }
+    let number = IN_USE | u64::from(fd as u32);
+    let of_number = |word: u64| word & (IN_USE | u64::from(u32::MAX)) == number;
+    let mut marked = false;
+    for slot in &SLOTS {
+        let mut word = slot.word.load(Ordering::SeqCst);
+        while of_number(word) {
+            match slot.word.compare_exchange(
+                word,
+                word | CLOSED,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => {
+                    marked = true;
+                    break;
+                }
+                Err(now) => word = now,
+            }
+        }
+    }
+    if !marked {
+        return;
+    }
+    // A cancellation of the thread acts at the close itself, with the queue
+    // already dealt with.
+    let mut state_before = 0;
+    unsafe { pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &mut state_before) };
+    // Deliberate breakage `break-aio-close-handler-locks`: a handler takes
+    // the lock of the lanes, which the thread under it may hold.
+    let handler = !cfg!(feature = "break-aio-close-handler-locks")
+        && unsafe { stafeto_in_handler() } != 0;
+    if !handler {
+        let mut told = Vec::new();
+        {
+            let mut state = lock();
+            for lane in &mut state.lanes {
+                if lane.fd == fd && closed(lane.slot) {
+                    unsafe { cancel_queued(&mut lane.jobs, &mut told) };
+                }
+            }
+        }
+        for (job, event) in told {
+            unsafe { tell(job, &event) };
+        }
+    }
+    for slot in &SLOTS {
+        loop {
+            let word = slot.word.load(Ordering::SeqCst);
+            if !of_number(word) || word & CLOSED == 0 {
+                break;
+            }
+            let running = slot.running.load(Ordering::SeqCst);
+            // A handler does not wait for the publication, which takes the
+            // lock.
+            let wait = match running {
+                STARTING | ON_NUMBER => true,
+                ENDING => !handler,
+                _ => false,
+            };
+            // Deliberate breakage `break-aio-close-no-wait`.
+            if !wait || cfg!(feature = "break-aio-close-no-wait") && running != STARTING {
+                break;
+            }
+            let _ = unsafe {
+                Sys::futex_wait(
+                    ptr::from_ref(&slot.running).cast_mut().cast(),
+                    running,
+                    None,
+                )
+            };
+        }
+    }
+    unsafe { pthread_setcancelstate(state_before, ptr::null_mut()) };
+}
+
 /// Whether the request has ended (a block that was never used has not).
 fn ended(cb: *const aiocb) -> bool {
     state_of(cb).load(Ordering::Acquire) >= ENDED
@@ -156,6 +373,7 @@ fn lock() -> crate::sync::MutexGuard<'static, State> {
     let me = getpid();
     if state.owner != me {
         state.lanes.clear();
+        free_all_slots();
         state.owner = me;
     }
     state
@@ -181,6 +399,7 @@ pub(crate) unsafe fn fork_child() {
     unsafe {
         let state = &mut *STATE.as_ptr();
         state.lanes.clear();
+        free_all_slots();
         state.owner = getpid();
         STATE.manual_unlock();
     }
@@ -293,21 +512,22 @@ unsafe fn publish(cb: *mut aiocb, error: c_int, value: ssize_t) {
     futex_wake(&EPOCH, i32::MAX);
 }
 
-/// The request that runs in the lane of `fd` has ended with `error` and
+/// The request that runs in the lane of `slot` has ended with `error` and
 /// `value`: published, then told as its `sigevent` and the end of its list
 /// ask. The control block is not touched after it is published (the caller
 /// may free it), so the notification is copied first. The lane is idle in the
 /// same step that publishes the end, so `aio_cancel` counts a request as
 /// running exactly as long as `aio_error` does, and never while its notice is
 /// on the way.
-unsafe fn finish_running(fd: c_int, job: Job, error: c_int, value: ssize_t) {
+unsafe fn finish_running(slot: usize, job: Job, error: c_int, value: ssize_t) {
     let event = unsafe { (*job.cb).aio_sigevent.clone() };
     {
         let mut state = lock();
-        if let Some(lane) = state.lanes.iter_mut().find(|l| l.fd == fd) {
+        if let Some(lane) = state.lanes.iter_mut().find(|l| l.slot == slot) {
             lane.running = false;
         }
         unsafe { publish(job.cb, error, value) };
+        set_running(slot, IDLE);
     }
     unsafe { tell(job, &event) };
 }
@@ -339,38 +559,27 @@ fn block_signals() {
 
 /// Carries a read or a write out; the position is the request's, and a file
 /// that has none (a pipe, a terminal) is read or written where it is.
-unsafe fn transfer(cb: *mut aiocb, kind: Kind) -> (c_int, ssize_t) {
+unsafe fn transfer(cb: *mut aiocb, kind: Kind, fd: c_int) -> (c_int, ssize_t) {
     let request = unsafe { &*cb };
     platform::ERRNO.set(0);
     // A file opened for appending gets the data at its end, wherever the
     // request's offset points.
-    let append =
-        kind == Kind::Write && unsafe { fcntl(request.aio_fildes, F_GETFL, 0) } & O_APPEND != 0;
+    let append = kind == Kind::Write && unsafe { fcntl(fd, F_GETFL, 0) } & O_APPEND != 0;
     let mut done = unsafe {
         if append {
-            write(request.aio_fildes, request.aio_buf, request.aio_nbytes)
+            write(fd, request.aio_buf, request.aio_nbytes)
         } else if kind == Kind::Read {
-            pread(
-                request.aio_fildes,
-                request.aio_buf,
-                request.aio_nbytes,
-                request.aio_offset,
-            )
+            pread(fd, request.aio_buf, request.aio_nbytes, request.aio_offset)
         } else {
-            pwrite(
-                request.aio_fildes,
-                request.aio_buf,
-                request.aio_nbytes,
-                request.aio_offset,
-            )
+            pwrite(fd, request.aio_buf, request.aio_nbytes, request.aio_offset)
         }
     };
     if done < 0 && platform::ERRNO.get() == ESPIPE {
         done = unsafe {
             if kind == Kind::Read {
-                read(request.aio_fildes, request.aio_buf, request.aio_nbytes)
+                read(fd, request.aio_buf, request.aio_nbytes)
             } else {
-                write(request.aio_fildes, request.aio_buf, request.aio_nbytes)
+                write(fd, request.aio_buf, request.aio_nbytes)
             }
         };
     }
@@ -381,12 +590,51 @@ unsafe fn transfer(cb: *mut aiocb, kind: Kind) -> (c_int, ssize_t) {
     }
 }
 
-/// Carries out the request that runs in the lane of `fd`.
-unsafe fn carry_out(fd: c_int, job: Job) {
-    let (error, value) = match job.kind {
-        Kind::Read | Kind::Write => unsafe { transfer(job.cb, job.kind) },
+/// Whether a request on `fd` ends in bounded time with no duplicate: a file,
+/// a block device, a directory, or a fast socket, which never blocks and has
+/// no duplicate. A bad descriptor ends at once with its error.
+fn bounded(fd: c_int) -> bool {
+    if fd >= FAST_BASE {
+        return true;
+    }
+    let mut status = MaybeUninit::<stat>::uninit();
+    if unsafe { fstat(fd, status.as_mut_ptr()) } != 0 {
+        return true;
+    }
+    let kind = unsafe { status.assume_init() }.st_mode & S_IFMT;
+    kind == S_IFREG || kind == S_IFBLK || kind == S_IFDIR
+}
+
+/// A duplicate of `fd` that a child of `fork` and a new program do not get,
+/// or the error number.
+fn copy_of(fd: c_int) -> Result<c_int, c_int> {
+    // Deliberate breakage `break-aio-copy-on-fork`: a child gets it.
+    let command = if cfg!(feature = "break-aio-copy-on-fork") {
+        F_DUPFD_CLOEXEC
+    } else {
+        F_DUPFD_CLOFORK
+    };
+    let mut copy = unsafe { fcntl(fd, command, COPY_MINIMUM as c_ulonglong) };
+    if copy < 0 {
+        copy = unsafe { fcntl(fd, command, 3) };
+    }
+    if copy < 0 {
+        return Err(platform::ERRNO.get());
+    }
+    let flags = if cfg!(feature = "break-aio-copy-on-fork") {
+        FD_CLOEXEC
+    } else {
+        FD_CLOEXEC | FD_CLOFORK
+    };
+    unsafe { fcntl(copy, F_SETFD, flags as c_ulonglong) };
+    Ok(copy)
+}
+
+/// Carries a request out on `fd`.
+unsafe fn operate(job: Job, fd: c_int) -> (c_int, ssize_t) {
+    match job.kind {
+        Kind::Read | Kind::Write => unsafe { transfer(job.cb, job.kind, fd) },
         Kind::Sync | Kind::DataSync => {
-            let fd = unsafe { (*job.cb).aio_fildes };
             let flushed = if job.kind == Kind::Sync {
                 fsync(fd)
             } else {
@@ -398,33 +646,84 @@ unsafe fn carry_out(fd: c_int, job: Job) {
                 (0, 0)
             }
         }
+    }
+}
+
+/// Carries out the request that runs in the lane of `slot`, whose number is
+/// `fd` and held by the state `STARTING`.
+unsafe fn carry_out(slot: usize, fd: c_int, job: Job) {
+    // The kind is asked once, here, and decides what `close` does.
+    let (error, value) = if bounded(fd) {
+        set_running(slot, ON_NUMBER);
+        let end = unsafe { operate(job, fd) };
+        set_running(slot, ENDING);
+        end
+    } else {
+        match copy_of(fd) {
+            Ok(copy) => {
+                set_running(slot, IDLE);
+                let end = unsafe { operate(job, copy) };
+                // The layer's close: the duplicate has no queue.
+                let _ = Sys::close(copy);
+                end
+            }
+            // Never on the bare number. Deliberate breakage
+            // `break-aio-close-bare-number`.
+            Err(_) if cfg!(feature = "break-aio-close-bare-number") => unsafe {
+                operate(job, fd)
+            },
+            Err(errno) => {
+                set_running(slot, ENDING);
+                (errno, -1)
+            }
+        }
     };
-    unsafe { finish_running(fd, job, error, value) };
+    unsafe { finish_running(slot, job, error, value) };
 }
 
 /// The thread of a lane: its requests in order, and the end of the lane
-/// when none is left.
+/// when none is left or the number was retired.
 extern "C" fn worker(arg: *mut c_void) -> *mut c_void {
     block_signals();
-    let fd = arg as usize as c_int;
+    let slot = arg as usize;
     loop {
+        let mut told = Vec::new();
         let job = {
             let mut state = lock();
-            let Some(at) = state.lanes.iter().position(|l| l.fd == fd) else {
+            let Some(at) = state.lanes.iter().position(|l| l.slot == slot) else {
                 return ptr::null_mut();
             };
-            match state.lanes[at].jobs.pop_front() {
+            let fd = state.lanes[at].fd;
+            let next = state.lanes[at].jobs.front().copied();
+            let job = next.filter(|_| {
+                // Held before the look at the mark: `retire` marks and then
+                // looks at this word.
+                set_running(slot, STARTING);
+                !closed(slot)
+            });
+            match job {
                 Some(job) => {
+                    state.lanes[at].jobs.pop_front();
                     state.lanes[at].running = true;
-                    job
+                    Some((fd, job))
                 }
                 None => {
+                    unsafe { cancel_queued(&mut state.lanes[at].jobs, &mut told) };
                     state.lanes.swap_remove(at);
-                    return ptr::null_mut();
+                    free_slot(slot);
+                    None
                 }
             }
         };
-        unsafe { carry_out(fd, job) };
+        match job {
+            Some((fd, job)) => unsafe { carry_out(slot, fd, job) },
+            None => {
+                for (job, event) in told {
+                    unsafe { tell(job, &event) };
+                }
+                return ptr::null_mut();
+            }
+        }
     }
 }
 
@@ -455,14 +754,28 @@ unsafe fn submit(cb: *mut aiocb, kind: Kind, group: *mut Group) -> Result<(), c_
         return Err(EAGAIN);
     }
     let job = Job { cb, kind, group };
-    if let Some(lane) = state.lanes.iter_mut().find(|l| l.fd == fd) {
+    if let Some(lane) = state
+        .lanes
+        .iter_mut()
+        .find(|l| l.fd == fd && !closed(l.slot))
+    {
         lane.jobs.push_back(job);
         return Ok(());
     }
+    // `close` asks whether it runs in a handler.
+    #[cfg(stafeto)]
+    unsafe {
+        stafeto_track_handlers();
+    }
+    let Some(slot) = take_slot(fd) else {
+        state_of(cb).store(NEW, Ordering::Release);
+        return Err(EAGAIN);
+    };
     let mut jobs = VecDeque::new();
     jobs.push_back(job);
     state.lanes.push(Lane {
         fd,
+        slot,
         jobs,
         running: false,
     });
@@ -472,11 +785,12 @@ unsafe fn submit(cb: *mut aiocb, kind: Kind, group: *mut Group) -> Result<(), c_
             thread.as_mut_ptr(),
             ptr::null(),
             worker,
-            fd as usize as *mut c_void,
+            slot as *mut c_void,
         )
     };
     if made != 0 {
         state.lanes.pop();
+        free_slot(slot);
         state_of(cb).store(NEW, Ordering::Release);
         return Err(EAGAIN);
     }
@@ -698,16 +1012,22 @@ pub unsafe extern "C" fn aio_cancel(fildes: c_int, aiocbp: *mut aiocb) -> c_int 
     {
         let mut state = lock();
         let mut cancelled: Vec<Job> = Vec::new();
-        if let Some(lane) = state.lanes.iter_mut().find(|l| l.fd == fildes) {
+        if let Some(lane) = state
+            .lanes
+            .iter_mut()
+            .find(|l| l.fd == fildes && !closed(l.slot))
+        {
             if aiocbp.is_null() {
                 cancelled.extend(lane.jobs.drain(..));
                 not_cancelled = lane.running;
             } else if let Some(at) = lane.jobs.iter().position(|j| j.cb == aiocbp) {
                 cancelled.extend(lane.jobs.remove(at));
-            } else {
-                // It is the one that runs, or it has ended since the look above.
-                not_cancelled = state_of(aiocbp).load(Ordering::Acquire) == RUNNING;
             }
+        }
+        // A request whose number was closed runs in a lane that is not of this
+        // number any longer.
+        if !aiocbp.is_null() && cancelled.is_empty() {
+            not_cancelled = state_of(aiocbp).load(Ordering::Acquire) == RUNNING;
         }
         // All of them leave the queue and end in one step under the lock, so
         // no other caller finds one that is in neither place.

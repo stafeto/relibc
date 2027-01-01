@@ -580,6 +580,21 @@ pub(crate) fn fork_done() {
     unsafe { stafeto_fork_done() }
 }
 
+/// `dup2` and `dup3` retire the queue of the number they are about to give
+/// away: only when they will, so the source is open and another number.
+fn retire_target(source: c_int, target: c_int) {
+    // Deliberate breakage `break-aio-dup-keeps-queue`.
+    if cfg!(feature = "break-aio-dup-keeps-queue") {
+        return;
+    }
+    if source != target
+        && crate::header::aio::in_use()
+        && unsafe { crate::header::fcntl::fcntl(source, crate::header::fcntl::F_GETFD, 0) } >= 0
+    {
+        crate::header::aio::retire(target);
+    }
+}
+
 /// The stafeto layer returns a value or a negated errno.
 fn ret(value: isize) -> Result<isize> {
     if value < 0 {
@@ -1043,6 +1058,7 @@ impl Pal for Sys {
     }
 
     fn close(fildes: c_int) -> Result<()> {
+        crate::header::aio::retire(fildes);
         ret(unsafe { stafeto_close(fildes) } as isize).map(|_| ())
     }
 
@@ -1051,6 +1067,7 @@ impl Pal for Sys {
     }
 
     fn dup2(fildes: c_int, fildes2: c_int) -> Result<c_int> {
+        retire_target(fildes, fildes2);
         ret(unsafe { stafeto_dup2(fildes, fildes2) } as isize).map(|v| v as c_int)
     }
 
@@ -1087,6 +1104,10 @@ impl Pal for Sys {
     }
 
     fn dup3(fildes: c_int, fildes2: c_int, flag: c_int) -> Result<c_int> {
+        // A call with a flag that is none of these changes nothing.
+        if flag & !(crate::header::fcntl::O_CLOEXEC | crate::header::fcntl::O_CLOFORK) == 0 {
+            retire_target(fildes, fildes2);
+        }
         ret(unsafe { stafeto_dup3(fildes, fildes2, flag) } as isize).map(|v| v as c_int)
     }
 

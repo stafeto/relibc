@@ -159,6 +159,13 @@ break-timer-firing = []
 # Deliberate break of stafeto's tests: glob reads the directory above every component of a
 # pattern, those with no special character included.
 break-glob-reads-parents = []
+# Deliberate breaks of the retirement of the queues of aio (stafeto: relibc-hello).
+break-aio-close-keeps-queue = []
+break-aio-close-no-wait = []
+break-aio-dup-keeps-queue = []
+break-aio-close-handler-locks = []
+break-aio-copy-on-fork = []
+break-aio-close-bare-number = []
 
 [profile.dev]
 panic = "abort"
