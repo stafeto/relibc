@@ -7,9 +7,16 @@
 
 int main()
 {
-    char *expected_output = "$7$C6..../....$SodiumChloride$aAM7wxp7ayfEF.ZLedy2490m85oOR228oZTB7jPbmdG";
+    // RFC 7914 section 12, in the form of libxcrypt
+    char *expected_output = "$7$C6..../....SodiumChloride$kBGj9fHznVYFQMEn/qDCfrDevf9YDtcDdKvEqHJLV8D";
     char *result = crypt("pleaseletmein", "$7$C6..../....SodiumChloride");
     assert(strcmp(result, expected_output) == 0);
+
+    // A stored hash gives itself again
+    result = crypt("pleaseletmein", expected_output);
+    assert(strcmp(result, expected_output) == 0);
+    result = crypt("another password", expected_output);
+    assert(strcmp(result, expected_output) != 0);
 
     // No salt
     result = crypt("pleaseletmein", "$7$C6..../....");

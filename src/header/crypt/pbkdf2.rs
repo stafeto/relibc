@@ -1,67 +1,41 @@
 use super::{PBKDF2_ITERATIONS, gen_salt};
 use alloc::string::{String, ToString};
 use base64ct::{Base64Bcrypt, Encoding};
-use core::str;
 use pbkdf2::pbkdf2_hmac;
 use sha2::Sha256;
 
-/// Performs PBKDF2 key derivation on a given password with a specific setting.
+/// `$8$`, relibc's form of PBKDF2-HMAC-SHA256.
 ///
-/// # Parameters
-/// * `passw`: The password to be hashed. It must be a string slice (`&str`).
-/// * `setting`: The settings for the PBKDF2 key derivation. It must be a string slice (`&str`)
-///   and should follow the format `$<iter>$<salt>`. The `<iter>` part should be a hexadecimal
-///   number representing the iteration count for the PBKDF2 function. The `<salt>` part should
-///   be a base64-encoded string representing the salt to be used for the PBKDF2 function.
+/// `setting` is `$8$`, the iterations in hexadecimal, `$` and the salt; the
+/// salt may end with `$` and a hash, as a stored string does, and an empty
+/// setting of the salt takes one of the generator. The result is
+/// `$8$iterations$salt$hash`, so a stored string gives itself again for its
+/// password.
 ///
-/// # Returns
-/// * `Option<String>`: Returns `Some(String)` if the PBKDF2 operation was successful, where the
-///   returned string is the result of the PBKDF2 operation formatted according to the Modular
-///   Crypt Format (MCF). If the PBKDF2 operation failed, it returns `None`.
-///
-/// # Errors
-/// * If the `setting` does not contain a '$' character.
-/// * If the `setting` contains another '$' character after the first one.
-/// * If the `<salt>` part of the `setting` is empty.
-/// * If the `<iter>` part of the `setting` cannot be converted into a `u32` integer.
-///
-/// # Example
-/// ```
-/// let password = "my_password";
-/// let setting = "$8$3e8$salt";
-/// let result = crypt_pbkdf2(password, setting);
-/// assert!(result.is_some());
-/// ```
-///
-/// # Note
-/// The `crypt_pbkdf2` function uses the SHA256 hashing algorithm for the PBKDF2 operation.
-/// The output of the PBKDF2 operation is base64-encoded using the BCrypt variant of base64.
+/// None for a setting with no `$` after the iterations, with iterations that
+/// are no number or above the limit.
 pub fn crypt_pbkdf2(passw: &[u8], setting: &str) -> Option<String> {
-    if let Some((iter_str, salt)) = &setting[3..].split_once('$') {
-        if salt.contains('$') {
-            return None;
-        }
+    let (iter_str, rest) = setting.get(3..)?.split_once('$')?;
 
-        let actual_salt = if !salt.is_empty() {
-            salt.to_string()
-        } else {
-            gen_salt()?
-        };
-
-        let iter = u32::from_str_radix(iter_str, 16).ok()?;
-        if iter > PBKDF2_ITERATIONS {
-            return None;
-        }
-        let mut buffer = [0u8; 32];
-        pbkdf2_hmac::<Sha256>(passw, actual_salt.as_bytes(), iter, &mut buffer);
-
-        Some(format!(
-            "$8${}${}${}",
-            iter_str,
-            actual_salt,
-            Base64Bcrypt::encode_string(&buffer)
-        ))
+    let actual_salt = if rest.is_empty() {
+        gen_salt()?
+    } else if cfg!(feature = "break-crypt-stored-hash") {
+        rest.to_string()
     } else {
-        None
+        rest.split('$').next()?.to_string()
+    };
+
+    let iter = u32::from_str_radix(iter_str, 16).ok()?;
+    if iter > PBKDF2_ITERATIONS {
+        return None;
     }
+    let mut buffer = [0u8; 32];
+    pbkdf2_hmac::<Sha256>(passw, actual_salt.as_bytes(), iter, &mut buffer);
+
+    Some(format!(
+        "$8${}${}${}",
+        iter_str,
+        actual_salt,
+        Base64Bcrypt::encode_string(&buffer)
+    ))
 }

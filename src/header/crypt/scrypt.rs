@@ -1,65 +1,46 @@
 use super::{SCRYPT_WORK, WORK_MEMORY, gen_salt, room_for};
 use crate::platform::types::{c_uchar, c_uint};
 use alloc::string::{String, ToString};
-use base64ct::{Base64Bcrypt, Encoding};
-use core::str;
 use scrypt::{Params, scrypt};
 
-/// Map for encoding and decoding
-#[inline(always)]
-fn to_digit(c: char, radix: u32) -> Option<u32> {
-    match c {
-        '.' => Some(0),
-        '/' => Some(1),
-        _ => c.to_digit(radix).map(|d| d + 2),
-    }
+/// The alphabet of `$7$`: the digits of the cost and of the hash.
+const DIGITS: &[u8; 64] = b"./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+
+/// The value of `digits`, six bits each, the lowest first. None for a byte
+/// outside `DIGITS`.
+fn decode_uint(digits: &[u8]) -> Option<c_uint> {
+    digits.iter().rev().try_fold(0, |value: c_uint, &digit| {
+        let six = DIGITS.iter().position(|&d| d == digit)?;
+        Some((value << 6) | six as c_uint)
+    })
 }
 
-/// Decodes a 5 character lengt str value to c_uint
-///
-/// # Arguments
-///
-/// * `value` - A string slice that represents a u32 value in base64
-///
-/// # Returns
-///
-/// * `Option<c_uint>` - Returns the decoded c_uint value if successful, otherwise None
-fn dencode_uint(value: &str) -> Option<c_uint> {
-    if value.len() != 5 {
-        return None;
+/// `bytes` in `DIGITS`, three bytes to four digits, the lowest bits first.
+fn encode(bytes: &[u8]) -> String {
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let value = chunk
+            .iter()
+            .rev()
+            .fold(0u32, |value, &b| (value << 8) | u32::from(b));
+        for i in 0..(chunk.len() * 8).div_ceil(6) {
+            out.push(char::from(DIGITS[(value >> (6 * i)) as usize & 63]));
+        }
     }
-
-    value
-        .chars()
-        .enumerate()
-        .try_fold(0 as c_uint, |acc, (i, c)| {
-            acc.checked_add((to_digit(c, 30)? as c_uint) << (i * 6))
-        })
+    out
 }
 
-/// Reads settings for password encryption
-///
-/// # Arguments
-///
-/// * `setting` - A string slice that represents the settings
-///
-/// # Returns
-///
-/// * `Option<(c_uchar, c_uint, c_uint, String)>` - Returns a tuple containing the settings if successful, otherwise None
-fn read_setting(setting: &str) -> Option<(c_uchar, c_uint, c_uint, String)> {
-    let nlog2 = c_uchar::try_from(to_digit(setting.chars().next()?, 30)?)
-        .expect("digit should be within range");
-    let r = dencode_uint(&setting[1..6])?;
-    let p = dencode_uint(&setting[6..11])?;
-
-    let salt = &setting[11..];
-    let actual_salt = if !salt.is_empty() {
-        salt.to_string()
-    } else {
-        gen_salt()?
-    };
-
-    Some((nlog2, r, p, actual_salt))
+/// The salt of `rest`, what follows the cost in a setting: a stored hash gives
+/// its salt up to the last `$`, a setting of a new hash is all salt, and an
+/// empty one takes a salt of the generator.
+fn salt_of(rest: &str) -> Option<String> {
+    if rest.is_empty() {
+        return gen_salt();
+    }
+    match rest.rsplit_once('$') {
+        Some((salt, _)) if !cfg!(feature = "break-crypt-stored-hash") => Some(salt.to_string()),
+        _ => Some(rest.to_string()),
+    }
 }
 
 /// The bytes of the work memory of the cost 2^`nlog2`, `r`, `p`:
@@ -82,43 +63,21 @@ fn within_limits(nlog2: c_uchar, r: c_uint, p: c_uint) -> bool {
         && n.saturating_mul(u64::from(r)).saturating_mul(u64::from(p)) <= SCRYPT_WORK
 }
 
-/// Performs Scrypt key derivation on a given password with a specific setting.
+/// `$7$` as libxcrypt computes it.
 ///
-/// # Parameters
-/// * `passw`: The password to be hashed. It must be a string slice (`&str`).
-/// * `setting`: The settings for the Scrypt key derivation. It must be a string slice (`&str`)
-///   and should follow the format `$<Nlog2>$<r>$<p>$<salt>`. The `<Nlog2>` part should be a decimal
-///   number representing the logarithm base 2 of the CPU/memory cost factor N for Scrypt. The `<r>`
-///   part should be a decimal number representing the block size r. The `<p>` part should be a decimal
-///   number representing the parallelization factor p. The `<salt>` part should be a base64-encoded
-///   string representing the salt to be used for the Scrypt function.
+/// `setting` is `$7$`, one digit of log2 N, five of r, five of p and the salt;
+/// the salt may end with `$` and a hash, as a stored string does. The result
+/// is the setting up to the salt, `$` and the 43 digits of the 32 bytes of
+/// scrypt, so a stored string gives itself again for its password.
 ///
-/// # Returns
-/// * `Option<String>`: Returns `Some(String)` if the Scrypt operation was successful, where the
-///   returned string is the result of the Scrypt operation formatted according to the Modular
-///   Crypt Format (MCF). If the Scrypt operation failed, it returns `None`.
-///
-/// # Errors
-/// * If the `setting` length is less than 14 characters.
-/// * If the `scrypt` function fails to perform the Scrypt operation.
-///
-/// # Example
-/// ```
-/// let password = "my_password";
-/// let setting = "$7$C6..../....SodiumChloride";
-/// let result = crypt_scrypt(password, setting);
-/// assert!(result.is_some());
-/// ```
-///
-/// # Note
-/// The `crypt_scrypt` function uses the Scrypt key derivation function for hashing.
-/// The output of the Scrypt operation is base64-encoded using the BCrypt variant of base64.
+/// None for a setting that is too short, has a digit outside the alphabet or
+/// asks for more than the limits allow, and for a heap with no room.
 pub fn crypt_scrypt(passw: &[u8], setting: &str) -> Option<String> {
-    if setting.len() < 14 {
-        return None;
-    }
-
-    let (nlog2, r, p, salt) = read_setting(&setting[3..])?;
+    let cost = setting.get(3..14)?.as_bytes();
+    let nlog2 = c_uchar::try_from(decode_uint(&cost[..1])?).ok()?;
+    let r = decode_uint(&cost[1..6])?;
+    let p = decode_uint(&cost[6..])?;
+    let salt = salt_of(&setting[14..])?;
     if !within_limits(nlog2, r, p) || !room_for(work_memory(nlog2, r, p)) {
         return None;
     }
@@ -128,10 +87,5 @@ pub fn crypt_scrypt(passw: &[u8], setting: &str) -> Option<String> {
 
     scrypt(passw, salt.as_bytes(), &params, &mut output).ok()?;
 
-    Some(format!(
-        "$7${}${}${}",
-        &setting[3..14],
-        salt,
-        Base64Bcrypt::encode_string(&output)
-    ))
+    Some(format!("{}{}${}", &setting[..14], salt, encode(&output)))
 }

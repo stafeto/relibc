@@ -175,6 +175,9 @@ break-aio-notice-code = []
 break-aio-attr-by-pointer = []
 break-aio-refused-silent = []
 break-aio-notice-naps = []
+# Deliberate break of stafeto's tests: crypt takes the hash of a stored $7$ or
+# $8$ string as part of the salt.
+break-crypt-stored-hash = []
 
 [profile.dev]
 panic = "abort"
