@@ -227,6 +227,8 @@ unsafe extern "C" {
     fn stafeto_thread_release(id: c_int);
     /// Frees what the threads that ended and were released held.
     fn stafeto_collect();
+    /// Delivers the signals that came in a section relibc ended itself.
+    fn stafeto_deferred_deliver();
     /// The stack of a new thread: `size` bytes with `guard` bytes of hole
     /// below them. Its lowest address, or a negated errno.
     fn stafeto_stack_map(size: usize, guard: usize) -> isize;
@@ -549,6 +551,8 @@ extern "C" fn fork_parent() {
     crate::header::stdio::fork_parent();
     unsafe { crate::header::time::thread_timer::fork_parent(); }
     unsafe { crate::header::aio::fork_parent(); }
+    // Last: no handler runs while one of the locks above is still held.
+    crate::sync::section::leave_kept_light_section();
 }
 
 /// fork's child handler: the locks of `fork_prepare` go, the table of
@@ -572,6 +576,7 @@ extern "C" fn fork_child() {
     stdio::fork_child();
     unsafe { crate::header::time::thread_timer::fork_child(); }
     unsafe { crate::header::aio::fork_child(); }
+    crate::sync::section::leave_kept_light_section();
 }
 
 /// The end of `fork`, after relibc let go of its locks: pending signals are
@@ -759,6 +764,13 @@ pub(crate) fn main_stack() -> Option<(*mut c_void, usize)> {
 /// Frees the stacks and blocks of released threads that ended.
 pub(crate) fn collect() {
     unsafe { stafeto_collect() }
+}
+
+/// The slow half of the end of a section that relibc counts itself
+/// (sync/section.rs).
+#[cold]
+pub(crate) fn deferred_deliver() {
+    unsafe { stafeto_deferred_deliver() }
 }
 
 /// relibc gave up the thread `os_tid` (`dealloc_thread`).

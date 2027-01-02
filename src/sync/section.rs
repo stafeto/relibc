@@ -7,7 +7,15 @@ use super::{
     Mutex, MutexGuard, futex_wait,
     mutex::{LOCKED, WAITING},
 };
-use crate::platform::sys::Section;
+use crate::{
+    ld_so::tcb::{OsSpecific, Tcb},
+    platform::sys::{Section, deferred_deliver},
+};
+use core::{
+    mem::offset_of,
+    sync::atomic::{AtomicU32, Ordering},
+};
+use generic_rt::GenericTcb;
 
 /// The lock, held with its section. The guard drops before the section.
 pub(crate) struct SectionGuard<'a, T> {
@@ -65,5 +73,109 @@ fn wait_for<T>(lock: &Mutex<T>) {
             }
             Err(_) => return,
         }
+    }
+}
+
+// The layer's thread block, as posix-thread lays it out: `flags` at 24 in the
+// block, the block at `os_specific` in the TCB. The layer asserts the same
+// offset and bits.
+const FLAGS_OFFSET: usize = 24;
+const DEPTH_SHIFT: u32 = 22;
+const DEPTH_ONE: u32 = 1 << DEPTH_SHIFT;
+const ENTRY_DEFERRED: u32 = 1 << 2;
+const _: () = assert!(offset_of!(GenericTcb<OsSpecific>, os_specific) == 32);
+
+/// The flags word of the calling thread's block; none before the thread has a
+/// TCB.
+fn flags() -> Option<&'static AtomicU32> {
+    if cfg!(feature = "break-malloc-plain-lock") {
+        return None;
+    }
+    // SAFETY: the TCB lives while its thread runs, and the word is atomic.
+    unsafe {
+        let tcb = Tcb::current()?;
+        let block = (&raw const tcb.generic.os_specific).cast::<u8>();
+        Some(&*block.add(FLAGS_OFFSET).cast::<AtomicU32>())
+    }
+}
+
+/// A critical section of depth only, inlined: a signal's handler waits for the
+/// end of the outermost one, with no call of the layer unless a signal came
+/// meanwhile. The holder keeps its level: a lock taken in it does not protect
+/// against priority inversion.
+pub(crate) struct LightSection {
+    flags: Option<&'static AtomicU32>,
+    outermost: bool,
+}
+
+impl LightSection {
+    #[inline]
+    fn enter() -> Self {
+        let flags = flags();
+        let outermost = flags
+            .map(|flags| flags.fetch_add(DEPTH_ONE, Ordering::SeqCst) >> DEPTH_SHIFT == 0)
+            .unwrap_or(false);
+        LightSection { flags, outermost }
+    }
+}
+
+impl Drop for LightSection {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(flags) = self.flags {
+            let old = flags.fetch_sub(DEPTH_ONE, Ordering::SeqCst);
+            if old >> DEPTH_SHIFT == 1 && old & ENTRY_DEFERRED != 0 {
+                deferred_deliver();
+            }
+        }
+    }
+}
+
+/// A lock held in a light section; the lock goes first, then the section.
+pub(crate) struct LightGuard<'a, T> {
+    guard: MutexGuard<'a, T>,
+    section: LightSection,
+}
+
+impl<T> LightGuard<'_, T> {
+    /// Whether this is the thread's only section: it may wait for a service
+    /// after the guard drops.
+    pub(crate) fn outermost(&self) -> bool {
+        self.section.outermost
+    }
+}
+
+impl<T> core::ops::Deref for LightGuard<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.guard
+    }
+}
+
+impl<T> core::ops::DerefMut for LightGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.guard
+    }
+}
+
+/// Takes `lock` inside a light section. As `lock_in_section`, a thread waits
+/// for the lock outside its section.
+#[inline]
+pub(crate) fn lock_in_light_section<T>(lock: &Mutex<T>) -> LightGuard<'_, T> {
+    loop {
+        let section = LightSection::enter();
+        if let Some(guard) = lock.try_lock() {
+            return LightGuard { guard, section };
+        }
+        drop(section);
+        wait_for(lock);
+    }
+}
+
+/// Ends the light section of a lock that `fork` kept, with no delivery: fork
+/// delivers the signals itself, once relibc's locks are all free.
+pub(crate) fn leave_kept_light_section() {
+    if let Some(flags) = flags() {
+        flags.fetch_sub(DEPTH_ONE, Ordering::SeqCst);
     }
 }

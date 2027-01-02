@@ -163,6 +163,11 @@ break-glob-reads-parents = []
 # component, finds nothing for "/", takes GLOB_PERIOD the other way round and calls errfunc for a
 # pattern that finds nothing.
 break-glob-old-matching = []
+# Deliberate breaks (`cargo xtask posix-tty break-malloc-plain-lock`, `relibc-threads
+# break-malloc-no-collect`): the allocator's lock is a plain mutex, with no section; a failed
+# allocation is not made again after the memory of ended threads came back.
+break-malloc-plain-lock = []
+break-malloc-no-collect = []
 # Deliberate breaks of the retirement of the queues of aio (stafeto: relibc-hello).
 break-aio-close-keeps-queue = []
 break-aio-close-no-wait = []
