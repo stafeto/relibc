@@ -105,17 +105,16 @@ fn flags() -> Option<&'static AtomicU32> {
 /// against priority inversion.
 pub(crate) struct LightSection {
     flags: Option<&'static AtomicU32>,
-    outermost: bool,
 }
 
 impl LightSection {
     #[inline]
     fn enter() -> Self {
         let flags = flags();
-        let outermost = flags
-            .map(|flags| flags.fetch_add(DEPTH_ONE, Ordering::SeqCst) >> DEPTH_SHIFT == 0)
-            .unwrap_or(false);
-        LightSection { flags, outermost }
+        if let Some(flags) = flags {
+            flags.fetch_add(DEPTH_ONE, Ordering::SeqCst);
+        }
+        LightSection { flags }
     }
 }
 
@@ -134,15 +133,13 @@ impl Drop for LightSection {
 /// A lock held in a light section; the lock goes first, then the section.
 pub(crate) struct LightGuard<'a, T> {
     guard: MutexGuard<'a, T>,
-    section: LightSection,
+    _section: LightSection,
 }
 
-impl<T> LightGuard<'_, T> {
-    /// Whether this is the thread's only section: it may wait for a service
-    /// after the guard drops.
-    pub(crate) fn outermost(&self) -> bool {
-        self.section.outermost
-    }
+/// Whether the thread has a block and stands in no section: it may wait for
+/// a service.
+pub(crate) fn outside_sections() -> bool {
+    flags().is_some_and(|flags| flags.load(Ordering::SeqCst) >> DEPTH_SHIFT == 0)
 }
 
 impl<T> core::ops::Deref for LightGuard<'_, T> {
@@ -165,7 +162,10 @@ pub(crate) fn lock_in_light_section<T>(lock: &Mutex<T>) -> LightGuard<'_, T> {
     loop {
         let section = LightSection::enter();
         if let Some(guard) = lock.try_lock() {
-            return LightGuard { guard, section };
+            return LightGuard {
+                guard,
+                _section: section,
+            };
         }
         drop(section);
         wait_for(lock);

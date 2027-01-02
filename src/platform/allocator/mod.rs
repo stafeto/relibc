@@ -59,12 +59,11 @@ fn allocate<T>(allocator: &Mutex<Dlmalloc>, take: impl Fn(&mut Dlmalloc) -> *mut
     }
     #[cfg(stafeto)]
     {
-        let (got, outermost) = {
-            let mut guard = lock(allocator);
-            let got = take(&mut guard);
-            (got, guard.outermost())
-        };
-        if !got.is_null() || !outermost || cfg!(feature = "break-malloc-no-collect") {
+        let got = take(&mut lock(allocator));
+        if !got.is_null()
+            || cfg!(feature = "break-malloc-no-collect")
+            || !crate::sync::section::outside_sections()
+        {
             return got;
         }
         crate::platform::sys::collect();

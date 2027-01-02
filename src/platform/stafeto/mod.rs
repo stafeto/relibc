@@ -534,10 +534,12 @@ extern "C" fn fork_prepare() {
     crate::platform::fork_lock_allocator();
     // The table of threads comes last: its lock is held in a section, which
     // the stop of the other threads (another thread's exec) waits for, and
-    // the stop parks the holder of a lock that stands outside one. A thread
-    // in a section waits for no such lock: the list and the allocator are
-    // taken before the section, and nothing under the table takes them. No
-    // holder of a section takes one of the locks above either.
+    // the stop parks the holder of a lock that stands outside one. The
+    // allocator's lock keeps its section, so this thread waits for the table
+    // with that depth held. It is safe: the table's holder stands in a
+    // section itself, so a stop lets it finish, and nothing under the table
+    // takes the allocator's lock. No holder of a section takes one of the
+    // other locks above either.
     crate::pthread::fork_lock();
 }
 
